@@ -1,6 +1,6 @@
 {
   "name": "@warmstash/init",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Migrate GitHub Actions workflows to warmstash/cache@v1 and open a safe draft benchmark PR",
   "author": "WarmStash Team",
   "type": "module",
