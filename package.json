@@ -2,13 +2,30 @@
   "name": "@warmstash/init",
   "version": "0.1.0",
   "description": "Migrate GitHub Actions workflows to warmstash/cache@v1 and open a safe draft benchmark PR",
+  "author": "WarmStash Team",
   "type": "module",
   "license": "MIT",
+  "keywords": [
+    "warmstash",
+    "github-actions",
+    "cache",
+    "ci",
+    "benchmark",
+    "rust",
+    "pnpm",
+    "monorepo"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/warmstash/init.git"
   },
+  "bugs": {
+    "url": "https://github.com/warmstash/init/issues"
+  },
   "homepage": "https://warmstash.com/migrate",
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "init": "./dist/cli.mjs",
     "warmstash-init": "./dist/cli.mjs"
