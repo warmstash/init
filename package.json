@@ -17,7 +17,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/warmstash/init.git"
+    "url": "git+https://github.com/warmstash/init.git"
   },
   "bugs": {
     "url": "https://github.com/warmstash/init/issues"
@@ -27,8 +27,7 @@
     "access": "public"
   },
   "bin": {
-    "init": "./dist/cli.mjs",
-    "warmstash-init": "./dist/cli.mjs"
+    "warmstash-init": "dist/cli.mjs"
   },
   "files": [
     "dist/cli.mjs",
