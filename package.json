@@ -1,0 +1,38 @@
+{
+  "name": "@warmstash/init",
+  "version": "0.1.0",
+  "description": "Migrate GitHub Actions workflows to warmstash/cache@v1 and open a safe draft benchmark PR",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/warmstash/init.git"
+  },
+  "homepage": "https://warmstash.com/migrate",
+  "bin": {
+    "init": "./dist/cli.mjs",
+    "warmstash-init": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist/cli.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.17.0",
+    "esbuild": "^0.28.2",
+    "oxlint": "^1.97.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.7.0"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs",
+    "lint": "oxlint -c .oxlintrc.json src tests build.mjs scripts"
+  }
+}
