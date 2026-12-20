@@ -1,3 +1,5 @@
+import { stripControlChars } from "./ui";
+
 export interface DiffLine {
   kind: "ctx" | "add" | "del";
   text: string;
@@ -37,17 +39,21 @@ const PRESET_MARKERS: Array<{ pattern: RegExp; mode: string }> = [
 const BUILD_SIGNAL_RE =
   /\b(pnpm|npm|yarn|bun|cargo|go\s+(build|test|vet)|uv\s+(sync|run)|pip\s+install|poetry\s+install|pytest|cmake|ninja|gradle|mvn|mvnw|bundle\s+install|setup-node|setup-go|setup-python|setup-uv|rust-toolchain)\b/i;
 
-const CACHE_ACTION_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache@[^\s#'"]+['"]?(.*)$/m;
-const CACHE_RESTORE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/restore@[^\s#'"]+['"]?(.*)$/m;
-const CACHE_SAVE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/save@[^\s#'"]+['"]?(.*)$/m;
-const RUST_CACHE_RE = /^(\s*)(-\s+)?uses:\s*['"]?Swatinem\/rust-cache@[^\s#'"]+['"]?(.*)$/m;
-const SETUP_NODE_RE = /\buses:\s*['"]?actions\/setup-node@/;
-const SETUP_PYTHON_RE = /\buses:\s*['"]?actions\/setup-python@/;
-const SETUP_GO_RE = /\buses:\s*['"]?actions\/setup-go@/;
-const SETUP_UV_RE = /\buses:\s*['"]?astral-sh\/setup-uv@/;
-const CHECKOUT_RE = /\buses:\s*['"]?actions\/checkout@/;
+const CACHE_ACTION_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache@[^\s#'"]+['"]?(.*)$/;
+const CACHE_RESTORE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/restore@[^\s#'"]+['"]?(.*)$/;
+const CACHE_SAVE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/save@[^\s#'"]+['"]?(.*)$/;
+const RUST_CACHE_RE = /^(\s*)(-\s+)?uses:\s*['"]?Swatinem\/rust-cache@[^\s#'"]+['"]?(.*)$/;
+const WARMSTASH_CACHE_RE = /^\s*(?:-\s+)?uses:\s*['"]?warmstash\/cache@/;
+const SHA_PIN_RE = /@[0-9a-f]{40}\b/i;
+const SETUP_NODE_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-node@/;
+const SETUP_PYTHON_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-python@/;
+const SETUP_GO_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-go@/;
+const SETUP_UV_RE = /^\s*(?:-\s+)?uses:\s*['"]?astral-sh\/setup-uv@/;
+const CHECKOUT_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/checkout@/;
 const TOOLCHAIN_SETUP_RE =
-  /\buses:\s*['"]?(actions\/setup-(node|python|go|java)|dtolnay\/rust-toolchain|pnpm\/action-setup|astral-sh\/setup-uv|oven-sh\/setup-bun|gradle\/actions\/setup-gradle)@/;
+  /^\s*(?:-\s+)?uses:\s*['"]?(actions\/setup-(node|python|go|java)|dtolnay\/rust-toolchain|pnpm\/action-setup|astral-sh\/setup-uv|oven-sh\/setup-bun|gradle\/actions\/setup-gradle)@/;
+
+const PRIVILEGED_PR_TRIGGERS = ["pull_request_target", "workflow_run", "issue_comment"] as const;
 
 const WARMSTASH_SUPPORTED_CACHE_KEYS = new Set([
   "path",
@@ -81,7 +87,6 @@ const RUST_CACHE_ONLY_KEYS = new Set([
   "prefix-key",
   "save-if",
   "env-vars",
-  "lookup-only",
   "key",
 ]);
 
@@ -92,6 +97,175 @@ function indentOf(line: string): number {
 function isBlankOrComment(line: string): boolean {
   const t = line.trim();
   return t === "" || t.startsWith("#");
+}
+
+function computeBlockScalarMask(lines: string[]): boolean[] {
+  const mask = Array.from({ length: lines.length }, () => false);
+  const blockStartRe =
+    /^(\s*)(?:-\s+)?(?:[A-Za-z0-9_.-]+|"[^"]+"|'[^']+')\s*:\s*[|>][+-]?\d*\s*(?:#.*)?$/;
+  const seqBlockStartRe = /^(\s*)-\s+[|>][+-]?\d*\s*(?:#.*)?$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] ?? "";
+    if (isBlankOrComment(line)) continue;
+    const m = line.match(blockStartRe) ?? line.match(seqBlockStartRe);
+    if (!m) continue;
+    const parentIndent = indentOf(line);
+    let j = i + 1;
+    while (j < lines.length) {
+      const next = lines[j] ?? "";
+      if (next.trim() === "") {
+        mask[j] = true;
+        j++;
+        continue;
+      }
+      if (indentOf(next) > parentIndent) {
+        mask[j] = true;
+        j++;
+        continue;
+      }
+      break;
+    }
+    i = j - 1;
+  }
+  return mask;
+}
+
+function isActiveLine(lines: string[], mask: boolean[], idx: number): boolean {
+  if (mask[idx]) return false;
+  return !isBlankOrComment(lines[idx] ?? "");
+}
+
+function sanitizeWarningSnippet(raw: string): string {
+  const cleaned = stripControlChars(raw, " ").replace(/\s+/g, " ").trim();
+  return cleaned.length > 60 ? `${cleaned.slice(0, 57)}...` : cleaned;
+}
+
+function detectPrivilegedPrTriggers(lines: string[], blockMask: boolean[]): string[] {
+  let onIdx = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
+    const line = lines[i] ?? "";
+    if (indentOf(line) === 0 && /^on\s*:/.test(line)) {
+      onIdx = i;
+      break;
+    }
+  }
+  if (onIdx < 0) return [];
+
+  const found = new Set<string>();
+  const onLine = lines[onIdx] ?? "";
+  const inline = onLine.replace(/^on\s*:\s*/, "").replace(/\s+#.*$/, "").trim();
+  if (inline !== "") {
+    for (const trigger of PRIVILEGED_PR_TRIGGERS) {
+      const re = new RegExp(`(^|[\\s,{[\\]'"])${trigger}([\\s,}\\]:'"]|$)`);
+      if (re.test(inline)) found.add(trigger);
+    }
+    return PRIVILEGED_PR_TRIGGERS.filter((t) => found.has(t));
+  }
+
+  let childIndent = -1;
+  for (let i = onIdx + 1; i < lines.length; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
+    const line = lines[i] ?? "";
+    const ind = indentOf(line);
+    if (ind <= 0) break;
+    if (childIndent < 0) childIndent = ind;
+    if (ind === childIndent) {
+      const m = line
+        .trim()
+        .match(/^(?:-\s+)?['"]?(pull_request_target|workflow_run|issue_comment)['"]?(?:\s*:|\s*$)/);
+      if (m && m[1]) found.add(m[1]);
+    }
+  }
+  return PRIVILEGED_PR_TRIGGERS.filter((t) => found.has(t));
+}
+
+function matchStepUses(
+  stepLines: string[],
+  stepMask: boolean[],
+  re: RegExp,
+): { idx: number; line: string; match: RegExpMatchArray } | null {
+  for (let i = 0; i < stepLines.length; i++) {
+    if (!isActiveLine(stepLines, stepMask, i)) continue;
+    const line = stepLines[i] ?? "";
+    const match = line.match(re);
+    if (match) return { idx: i, line, match };
+  }
+  return null;
+}
+
+function hasActiveLineMatching(lines: string[], mask: boolean[], re: RegExp): boolean {
+  for (let i = 0; i < lines.length; i++) {
+    if (!isActiveLine(lines, mask, i)) continue;
+    if (re.test(lines[i] ?? "")) return true;
+  }
+  return false;
+}
+
+function isConditionalSaveStep(stepLines: string[], stepMask: boolean[]): boolean {
+  for (let i = 0; i < stepLines.length; i++) {
+    if (!isActiveLine(stepLines, stepMask, i)) continue;
+    const m = (stepLines[i] ?? "").match(/^\s*(?:-\s+)?if:\s*(.+)$/);
+    if (!m || !m[1]) continue;
+    let expr = m[1].replace(/\s+#.*$/, "").trim();
+    if (expr.startsWith("${{") && expr.endsWith("}}")) {
+      expr = expr.slice(3, -2).trim();
+    }
+    const normalized = expr.replace(/\s+/g, "").toLowerCase();
+    return normalized !== "always()" && normalized !== "success()";
+  }
+  return false;
+}
+
+type TopPermissionsInfo =
+  | { kind: "none" }
+  | { kind: "empty" }
+  | { kind: "scalar"; raw: string }
+  | {
+      kind: "block";
+      entries: Array<{ key: string; rawLine: string; value: string }>;
+      idTokenValue?: string;
+    };
+
+function parseTopLevelPermissions(
+  lines: string[],
+  blockMask: boolean[],
+): TopPermissionsInfo {
+  const topBlocks = parseMapBlocks(lines, 0, lines.length, 0, blockMask);
+  const permSpan = topBlocks.find((b) => b.key === "permissions");
+  if (!permSpan) return { kind: "none" };
+
+  const line = lines[permSpan.start] ?? "";
+  const afterColon = line.replace(/^\s*permissions:\s*/, "").replace(/\s+#.*$/, "").trim();
+  if (afterColon === "{}") return { kind: "empty" };
+  if (afterColon !== "") {
+    return { kind: "scalar", raw: sanitizeWarningSnippet(afterColon) };
+  }
+
+  const childIndent = findFirstChildIndent(
+    lines,
+    permSpan.start + 1,
+    permSpan.end,
+    1,
+    blockMask,
+  );
+  if (childIndent < 0) return { kind: "empty" };
+
+  const entries: Array<{ key: string; rawLine: string; value: string }> = [];
+  let idTokenValue: string | undefined;
+  for (let i = permSpan.start + 1; i < permSpan.end; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
+    const entryLine = lines[i] ?? "";
+    if (indentOf(entryLine) !== childIndent) continue;
+    const m = entryLine.trim().match(/^([A-Za-z0-9_.-]+)\s*:\s*(.*)$/);
+    if (!m || !m[1]) continue;
+    const val = (m[2] ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "").toLowerCase();
+    entries.push({ key: m[1], rawLine: entryLine, value: val });
+    if (m[1] === "id-token") idTokenValue = val;
+  }
+  if (entries.length === 0) return { kind: "empty" };
+  return { kind: "block", entries, idTokenValue };
 }
 
 function detectModesFromText(yaml: string): string[] {
@@ -121,11 +295,12 @@ function parseMapBlocks(
   startIdx: number,
   endIdx: number,
   childIndent: number,
+  blockMask: boolean[],
 ): KeySpan[] {
   const spans: KeySpan[] = [];
   for (let i = startIdx; i < endIdx; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     const ind = indentOf(line);
     if (ind < childIndent) break;
     if (ind === childIndent) {
@@ -147,10 +322,11 @@ function findFirstChildIndent(
   startIdx: number,
   endIdx: number,
   minIndent: number,
+  blockMask: boolean[],
 ): number {
   for (let i = startIdx; i < endIdx; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     const ind = indentOf(line);
     if (ind >= minIndent) return ind;
     break;
@@ -165,13 +341,18 @@ interface StepSpan {
   propIndent: number;
 }
 
-function parseSteps(lines: string[], startIdx: number, endIdx: number): StepSpan[] {
-  const dashIndent = findFirstChildIndent(lines, startIdx, endIdx, 0);
+function parseSteps(
+  lines: string[],
+  startIdx: number,
+  endIdx: number,
+  blockMask: boolean[],
+): StepSpan[] {
+  const dashIndent = findFirstChildIndent(lines, startIdx, endIdx, 0, blockMask);
   if (dashIndent < 0) return [];
   const steps: StepSpan[] = [];
   for (let i = startIdx; i < endIdx; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     const ind = indentOf(line);
     if (ind < dashIndent) break;
     if (ind === dashIndent && line.trimStart().startsWith("- ")) {
@@ -201,18 +382,19 @@ function parseSteps(lines: string[], startIdx: number, endIdx: number): StepSpan
 
 function findWithBlock(
   stepLines: string[],
+  stepMask: boolean[],
 ): { start: number; end: number; keyIndent: number; childIndent: number } | null {
   for (let i = 0; i < stepLines.length; i++) {
+    if (!isActiveLine(stepLines, stepMask, i)) continue;
     const line = stepLines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     const m = line.match(/^(\s*)(?:-\s+)?with:\s*(#.*)?$/);
     if (!m) continue;
     const keyIndent = (m[1]?.length ?? 0) + (line.trimStart().startsWith("- ") ? 2 : 0);
     let end = stepLines.length;
     let childIndent = -1;
     for (let j = i + 1; j < stepLines.length; j++) {
+      if (!isActiveLine(stepLines, stepMask, j)) continue;
       const next = stepLines[j] ?? "";
-      if (isBlankOrComment(next)) continue;
       const nextInd = indentOf(next);
       if (nextInd <= keyIndent) {
         end = j;
@@ -233,12 +415,13 @@ interface WithEntry {
 
 function parseWithEntries(
   stepLines: string[],
+  stepMask: boolean[],
   block: { start: number; end: number; childIndent: number },
 ): WithEntry[] {
   const entries: WithEntry[] = [];
   for (let i = block.start + 1; i < block.end; i++) {
+    if (!isActiveLine(stepLines, stepMask, i)) continue;
     const line = stepLines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     const ind = indentOf(line);
     if (ind === block.childIndent) {
       const m = line.trim().match(/^([A-Za-z0-9_.-]+)\s*:/);
@@ -271,13 +454,14 @@ function ensurePermissionsInRange(
   label: string,
   changes: string[],
   warnings: string[],
-): { lines: string[]; delta: number } {
+  blockMask: boolean[],
+): { lines: string[]; delta: number; found: boolean } {
   const pad = " ".repeat(propIndent);
   const childPad = " ".repeat(propIndent + 2);
   let permLineIdx = -1;
   for (let i = startIdx; i < endIdx; i++) {
+    if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (isBlankOrComment(line)) continue;
     if (indentOf(line) === propIndent && line.trimStart().startsWith("permissions:")) {
       permLineIdx = i;
       break;
@@ -286,44 +470,51 @@ function ensurePermissionsInRange(
 
   if (permLineIdx >= 0) {
     const line = lines[permLineIdx] ?? "";
-    const afterColon = line.replace(/^\s*permissions:\s*/, "").replace(/#.*$/, "").trim();
+    const afterColon = line.replace(/^\s*permissions:\s*/, "").replace(/\s+#.*$/, "").trim();
     if (afterColon === "{}") {
       const replacement = [`${pad}permissions:`, `${childPad}contents: read`, `${childPad}id-token: write`];
       const next = [...lines.slice(0, permLineIdx), ...replacement, ...lines.slice(permLineIdx + 1)];
       changes.push(`Expanded ${label} permissions: {} to include id-token: write`);
-      return { lines: next, delta: replacement.length - 1 };
+      return { lines: next, delta: replacement.length - 1, found: true };
     }
     if (afterColon !== "") {
       warnings.push(
-        `Could not auto-edit scalar ${label} "permissions: ${afterColon}". Add "id-token: write" manually for keyless OIDC.`,
+        `Could not auto-edit scalar ${label} "permissions: ${sanitizeWarningSnippet(afterColon)}". Add "id-token: write" manually for keyless OIDC.`,
       );
-      return { lines, delta: 0 };
+      return { lines, delta: 0, found: true };
     }
     // Block permissions: inspect existing children
     let blockEnd = endIdx;
     for (let j = permLineIdx + 1; j < endIdx; j++) {
+      if (!isActiveLine(lines, blockMask, j)) continue;
       const next = lines[j] ?? "";
-      if (isBlankOrComment(next)) continue;
       if (indentOf(next) <= propIndent) {
         blockEnd = j;
         break;
       }
-      if (/^\s*id-token:\s*write\b/.test(next)) {
-        return { lines, delta: 0 };
+      if (/^\s*id-token:\s*['"]?write['"]?\b/.test(next)) {
+        return { lines, delta: 0, found: true };
       }
-      if (/^\s*id-token:\s*/.test(next)) {
+      const idTokenMatch = next.match(/^\s*id-token:\s*(.+)$/);
+      if (idTokenMatch && idTokenMatch[1]) {
+        const val = idTokenMatch[1].replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "").toLowerCase();
+        if (val === "none") {
+          warnings.push(
+            `Skipped overriding explicit "id-token: none" in ${label}; enable "id-token: write" manually if keyless OIDC is desired.`,
+          );
+          return { lines, delta: 0, found: true };
+        }
         const updated = [...lines];
         updated[j] = `${lines[j]!.match(/^\s*/)?.[0] ?? childPad}id-token: write`;
         changes.push(`Updated ${label} permissions.id-token to write for keyless OIDC`);
-        return { lines: updated, delta: 0 };
+        return { lines: updated, delta: 0, found: true };
       }
     }
-    const insertAt = blockEnd;
-    let adjustedInsert = insertAt;
+    let adjustedInsert = blockEnd;
     while (adjustedInsert > permLineIdx + 1 && isBlankOrComment(lines[adjustedInsert - 1] ?? "")) {
       adjustedInsert--;
     }
-    const childInd = findFirstChildIndent(lines, permLineIdx + 1, blockEnd, propIndent + 1);
+    const childInd = findFirstChildIndent(lines, permLineIdx + 1, blockEnd, propIndent + 1, blockMask);
     const entryPad = " ".repeat(childInd > 0 ? childInd : propIndent + 2);
     const next = [
       ...lines.slice(0, adjustedInsert),
@@ -331,10 +522,68 @@ function ensurePermissionsInRange(
       ...lines.slice(adjustedInsert),
     ];
     changes.push(`Added id-token: write to ${label} permissions for keyless OIDC`);
-    return { lines: next, delta: 1 };
+    return { lines: next, delta: 1, found: true };
   }
 
-  return { lines, delta: 0 };
+  return { lines, delta: 0, found: false };
+}
+
+function ensureJobPermissions(
+  jobLines: string[],
+  stepsPropStart: number,
+  jobPropIndent: number,
+  jobId: string,
+  topPerm: TopPermissionsInfo,
+  changes: string[],
+  warnings: string[],
+): string[] {
+  const jobMask = computeBlockScalarMask(jobLines);
+  const existing = ensurePermissionsInRange(
+    jobLines,
+    1,
+    jobLines.length,
+    jobPropIndent,
+    `job "${jobId}"`,
+    changes,
+    warnings,
+    jobMask,
+  );
+  if (existing.found) {
+    return existing.lines;
+  }
+
+  if (topPerm.kind === "block" && topPerm.idTokenValue === "write") {
+    return jobLines;
+  }
+  if (topPerm.kind === "block" && topPerm.idTokenValue === "none") {
+    warnings.push(
+      `Skipped overriding explicit workflow "id-token: none" for job "${jobId}"; enable "id-token: write" manually if keyless OIDC is desired.`,
+    );
+    return jobLines;
+  }
+  if (topPerm.kind === "scalar") {
+    warnings.push(
+      `Could not auto-edit workflow scalar "permissions: ${topPerm.raw}" for job "${jobId}". Add "id-token: write" manually for keyless OIDC.`,
+    );
+    return jobLines;
+  }
+
+  const pad = " ".repeat(jobPropIndent);
+  const childPad = " ".repeat(jobPropIndent + 2);
+  let block: string[];
+  if (topPerm.kind === "block") {
+    const inherited = topPerm.entries
+      .filter((e) => e.key !== "id-token")
+      .map((e) => `${childPad}${e.rawLine.trim()}`);
+    block = [`${pad}permissions:`, ...inherited, `${childPad}id-token: write`];
+    changes.push(
+      `Added job-level permissions with id-token: write to job "${jobId}" (preserving workflow scopes)`,
+    );
+  } else {
+    block = [`${pad}permissions:`, `${childPad}contents: read`, `${childPad}id-token: write`];
+    changes.push(`Added job-level permissions with id-token: write to job "${jobId}"`);
+  }
+  return [...jobLines.slice(0, stepsPropStart), ...block, ...jobLines.slice(stepsPropStart)];
 }
 
 function ensureTopLevelPermissions(
@@ -342,21 +591,22 @@ function ensureTopLevelPermissions(
   changes: string[],
   warnings: string[],
 ): string[] {
+  const blockMask = computeBlockScalarMask(lines);
   let hasTopPerm = false;
-  for (const line of lines) {
-    if (!isBlankOrComment(line) && indentOf(line) === 0 && line.startsWith("permissions:")) {
+  for (let i = 0; i < lines.length; i++) {
+    if (isActiveLine(lines, blockMask, i) && indentOf(lines[i] ?? "") === 0 && (lines[i] ?? "").startsWith("permissions:")) {
       hasTopPerm = true;
       break;
     }
   }
   if (hasTopPerm) {
-    return ensurePermissionsInRange(lines, 0, lines.length, 0, "workflow", changes, warnings).lines;
+    return ensurePermissionsInRange(lines, 0, lines.length, 0, "workflow", changes, warnings, blockMask).lines;
   }
 
   let insertAfter = -1;
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] ?? "";
-    if (indentOf(line) === 0 && /^(name|run-name|on):/.test(line)) {
+    if (!blockMask[i] && indentOf(line) === 0 && /^(name|run-name|on):/.test(line)) {
       insertAfter = i;
       if (line.startsWith("on:")) {
         let j = i + 1;
@@ -386,8 +636,11 @@ function ensureTopLevelPermissions(
 
 function rewriteCacheStep(
   stepLines: string[],
+  stepMask: boolean[],
   kind: "cache" | "restore" | "rust-cache",
+  jobId: string,
   changes: string[],
+  warnings: string[],
 ): string[] {
   const firstRe =
     kind === "rust-cache"
@@ -397,12 +650,18 @@ function rewriteCacheStep(
         : CACHE_ACTION_RE;
 
   const out = [...stepLines];
-  for (let i = 0; i < out.length; i++) {
-    const line = out[i] ?? "";
-    const m = line.match(firstRe);
-    if (m) {
-      out[i] = `${m[1] ?? ""}${m[2] ?? ""}uses: warmstash/cache@v1${m[3] ?? ""}`;
-      break;
+  const matched = matchStepUses(out, stepMask, firstRe);
+  if (matched) {
+    const shaPinned = SHA_PIN_RE.test(matched.line);
+    const trailingRaw = matched.match[3] ?? "";
+    const trailing = shaPinned
+      ? trailingRaw.replace(/\s*#\s*v?\d[\w.-]*\s*$/i, "")
+      : trailingRaw;
+    out[matched.idx] = `${matched.match[1] ?? ""}${matched.match[2] ?? ""}uses: warmstash/cache@v1${trailing}`;
+    if (shaPinned) {
+      warnings.push(
+        `Replaced SHA-pinned action with mutable tag warmstash/cache@v1 in job "${jobId}"; pin warmstash/cache to a full commit SHA if your policy requires SHA pinning.`,
+      );
     }
   }
 
@@ -414,15 +673,16 @@ function rewriteCacheStep(
     changes.push("Replaced actions/cache with warmstash/cache@v1");
   }
 
-  const withBlock = findWithBlock(out);
+  const withBlock = findWithBlock(out, stepMask);
   if (!withBlock) return out;
-  const entries = parseWithEntries(out, withBlock);
+  const entries = parseWithEntries(out, stepMask, withBlock);
   if (entries.length === 0) return out;
 
   const keptLines: string[] = [];
   let cursor = withBlock.start + 1;
   const droppedKeys: string[] = [];
   let mappedLookupOnly = false;
+  let addedReadonly = false;
 
   for (const entry of entries) {
     // Preserve intervening comments/blank lines before entry
@@ -431,23 +691,44 @@ function rewriteCacheStep(
       cursor++;
     }
     const lower = entry.key.toLowerCase();
-    if (kind === "rust-cache" && RUST_CACHE_ONLY_KEYS.has(lower)) {
-      droppedKeys.push(entry.key);
-      cursor = entry.end;
-      continue;
-    }
     if (lower === "lookup-only") {
       const rawLine = out[entry.start] ?? "";
       const m = rawLine.match(/^(\s*)lookup-only:\s*(.+)$/);
       if (m) {
-        const val = m[2]!.replace(/#.*$/, "").trim().toLowerCase();
+        const val = m[2]!.replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "").toLowerCase();
         if (val === "true") {
-          keptLines.push(`${m[1]}readonly: true`);
+          if (!addedReadonly) {
+            keptLines.push(`${m[1]}readonly: true`);
+            addedReadonly = true;
+          }
           mappedLookupOnly = true;
         } else {
           droppedKeys.push(entry.key);
         }
       }
+      cursor = entry.end;
+      continue;
+    }
+    if (kind === "rust-cache" && lower === "save-if") {
+      const rawLine = out[entry.start] ?? "";
+      const m = rawLine.match(/^(\s*)save-if:\s*(.+)$/);
+      const val = (m?.[2] ?? "").replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "");
+      if (val.toLowerCase() === "false") {
+        if (!addedReadonly) {
+          keptLines.push(`${m?.[1] ?? " ".repeat(withBlock.childIndent)}readonly: true`);
+          addedReadonly = true;
+        }
+        changes.push("Mapped rust-cache save-if: false to readonly: true");
+      } else if (val.toLowerCase() !== "true") {
+        warnings.push(
+          `Removed conditional rust-cache "save-if" guard in job "${jobId}"; set "readonly: true" on untrusted runs if you only want to save conditionally.`,
+        );
+      }
+      cursor = entry.end;
+      continue;
+    }
+    if (kind === "rust-cache" && RUST_CACHE_ONLY_KEYS.has(lower)) {
+      droppedKeys.push(entry.key);
       cursor = entry.end;
       continue;
     }
@@ -488,10 +769,11 @@ function rewriteCacheStep(
 
 function rewriteSetupStep(
   stepLines: string[],
+  stepMask: boolean[],
   kind: "node" | "python" | "go" | "uv",
   changes: string[],
 ): { lines: string[]; modified: boolean } {
-  const withBlock = findWithBlock(stepLines);
+  const withBlock = findWithBlock(stepLines, stepMask);
   if (kind === "go") {
     if (!withBlock) {
       const firstLine = stepLines[0] ?? "";
@@ -504,7 +786,7 @@ function rewriteSetupStep(
         modified: true,
       };
     }
-    const entries = parseWithEntries(stepLines, withBlock);
+    const entries = parseWithEntries(stepLines, stepMask, withBlock);
     const cacheEntry = entries.find((e) => e.key === "cache");
     const childPad = " ".repeat(withBlock.childIndent);
     if (cacheEntry) {
@@ -527,7 +809,7 @@ function rewriteSetupStep(
   }
 
   if (!withBlock) return { lines: stepLines, modified: false };
-  const entries = parseWithEntries(stepLines, withBlock);
+  const entries = parseWithEntries(stepLines, stepMask, withBlock);
   const keptLines: string[] = [];
   let cursor = withBlock.start + 1;
   let modified = false;
@@ -709,37 +991,42 @@ function invertDiffLines(diffLines: DiffLine[]): DiffLine[] {
 function migrateJobBlock(
   jobId: string,
   jobLines: string[],
+  jobMask: boolean[],
   jobPropIndent: number,
+  topPerm: TopPermissionsInfo | null,
   changes: string[],
   warnings: string[],
 ): { lines: string[]; migrated: boolean } {
-  const jobText = jobLines.join("\n");
-  if (/uses:\s*['"]?warmstash\/cache@/.test(jobText)) {
+  if (hasActiveLineMatching(jobLines, jobMask, WARMSTASH_CACHE_RE)) {
     return { lines: jobLines, migrated: false };
   }
 
-  const propSpans = parseMapBlocks(jobLines, 1, jobLines.length, jobPropIndent);
+  const propSpans = parseMapBlocks(jobLines, 1, jobLines.length, jobPropIndent, jobMask);
   const stepsProp = propSpans.find((s) => s.key === "steps");
   if (!stepsProp) {
     return { lines: jobLines, migrated: false };
   }
 
-  const steps = parseSteps(jobLines, stepsProp.start + 1, stepsProp.end);
+  const steps = parseSteps(jobLines, stepsProp.start + 1, stepsProp.end, jobMask);
   if (steps.length === 0) {
     return { lines: jobLines, migrated: false };
   }
 
-  const hasCheckout = CHECKOUT_RE.test(jobText);
+  const jobText = jobLines.join("\n");
+  const hasCheckout = hasActiveLineMatching(jobLines, jobMask, CHECKOUT_RE);
   const hasCacheAction =
-    CACHE_ACTION_RE.test(jobText) ||
-    CACHE_RESTORE_RE.test(jobText) ||
-    CACHE_SAVE_RE.test(jobText) ||
-    RUST_CACHE_RE.test(jobText);
+    hasActiveLineMatching(jobLines, jobMask, CACHE_ACTION_RE) ||
+    hasActiveLineMatching(jobLines, jobMask, CACHE_RESTORE_RE) ||
+    hasActiveLineMatching(jobLines, jobMask, CACHE_SAVE_RE) ||
+    hasActiveLineMatching(jobLines, jobMask, RUST_CACHE_RE);
   const hasSetupCache =
-    (SETUP_NODE_RE.test(jobText) && /^\s*cache:\s*['"]?(npm|pnpm|yarn)/m.test(jobText)) ||
-    (SETUP_PYTHON_RE.test(jobText) && /^\s*cache:\s*['"]?(pip|pipenv|poetry)/m.test(jobText)) ||
-    SETUP_GO_RE.test(jobText) ||
-    (SETUP_UV_RE.test(jobText) && /^\s*enable-cache:\s*['"]?true/m.test(jobText));
+    (hasActiveLineMatching(jobLines, jobMask, SETUP_NODE_RE) &&
+      hasActiveLineMatching(jobLines, jobMask, /^\s*cache:\s*['"]?(npm|pnpm|yarn)/)) ||
+    (hasActiveLineMatching(jobLines, jobMask, SETUP_PYTHON_RE) &&
+      hasActiveLineMatching(jobLines, jobMask, /^\s*cache:\s*['"]?(pip|pipenv|poetry)/)) ||
+    hasActiveLineMatching(jobLines, jobMask, SETUP_GO_RE) ||
+    (hasActiveLineMatching(jobLines, jobMask, SETUP_UV_RE) &&
+      hasActiveLineMatching(jobLines, jobMask, /^\s*enable-cache:\s*['"]?true/));
   const hasBuildSignal = BUILD_SIGNAL_RE.test(jobText);
 
   if (!hasCacheAction && !hasSetupCache && !(hasCheckout && hasBuildSignal)) {
@@ -755,57 +1042,62 @@ function migrateJobBlock(
   for (let idx = 0; idx < steps.length; idx++) {
     const span = steps[idx]!;
     const rawStep = jobLines.slice(span.start, span.end);
-    const stepText = rawStep.join("\n");
+    const stepMask = jobMask.slice(span.start, span.end);
 
-    if (CACHE_SAVE_RE.test(stepText)) {
+    if (matchStepUses(rawStep, stepMask, CACHE_SAVE_RE)) {
+      if (isConditionalSaveStep(rawStep, stepMask)) {
+        warnings.push(
+          `Removed conditional actions/cache/save step in job "${jobId}"; warmstash/cache@v1 saves automatically on job success unless "readonly: true" is set.`,
+        );
+      }
       changes.push(`Removed redundant actions/cache/save step in job "${jobId}"`);
       jobModified = true;
       continue;
     }
 
-    if (CACHE_RESTORE_RE.test(stepText)) {
-      rewrittenSteps.push(rewriteCacheStep(rawStep, "restore", changes));
+    if (matchStepUses(rawStep, stepMask, CACHE_RESTORE_RE)) {
+      rewrittenSteps.push(rewriteCacheStep(rawStep, stepMask, "restore", jobId, changes, warnings));
       hasWarmStashStep = true;
       jobModified = true;
       continue;
     }
 
-    if (RUST_CACHE_RE.test(stepText)) {
-      rewrittenSteps.push(rewriteCacheStep(rawStep, "rust-cache", changes));
+    if (matchStepUses(rawStep, stepMask, RUST_CACHE_RE)) {
+      rewrittenSteps.push(rewriteCacheStep(rawStep, stepMask, "rust-cache", jobId, changes, warnings));
       hasWarmStashStep = true;
       jobModified = true;
       continue;
     }
 
-    if (CACHE_ACTION_RE.test(stepText)) {
-      rewrittenSteps.push(rewriteCacheStep(rawStep, "cache", changes));
+    if (matchStepUses(rawStep, stepMask, CACHE_ACTION_RE)) {
+      rewrittenSteps.push(rewriteCacheStep(rawStep, stepMask, "cache", jobId, changes, warnings));
       hasWarmStashStep = true;
       jobModified = true;
       continue;
     }
 
     let processed = rawStep;
-    if (SETUP_NODE_RE.test(stepText)) {
-      const res = rewriteSetupStep(processed, "node", changes);
+    if (matchStepUses(rawStep, stepMask, SETUP_NODE_RE)) {
+      const res = rewriteSetupStep(processed, stepMask, "node", changes);
       processed = res.lines;
       if (res.modified) jobModified = true;
-    } else if (SETUP_PYTHON_RE.test(stepText)) {
-      const res = rewriteSetupStep(processed, "python", changes);
+    } else if (matchStepUses(rawStep, stepMask, SETUP_PYTHON_RE)) {
+      const res = rewriteSetupStep(processed, stepMask, "python", changes);
       processed = res.lines;
       if (res.modified) jobModified = true;
-    } else if (SETUP_GO_RE.test(stepText)) {
-      const res = rewriteSetupStep(processed, "go", changes);
+    } else if (matchStepUses(rawStep, stepMask, SETUP_GO_RE)) {
+      const res = rewriteSetupStep(processed, stepMask, "go", changes);
       processed = res.lines;
       if (res.modified) jobModified = true;
-    } else if (SETUP_UV_RE.test(stepText)) {
-      const res = rewriteSetupStep(processed, "uv", changes);
+    } else if (matchStepUses(rawStep, stepMask, SETUP_UV_RE)) {
+      const res = rewriteSetupStep(processed, stepMask, "uv", changes);
       processed = res.lines;
       if (res.modified) jobModified = true;
     }
 
-    if (CHECKOUT_RE.test(stepText)) {
+    if (matchStepUses(rawStep, stepMask, CHECKOUT_RE)) {
       lastCheckoutIdx = rewrittenSteps.length;
-    } else if (TOOLCHAIN_SETUP_RE.test(stepText)) {
+    } else if (matchStepUses(rawStep, stepMask, TOOLCHAIN_SETUP_RE)) {
       lastSetupIdx = rewrittenSteps.length;
     }
     rewrittenSteps.push(processed);
@@ -837,48 +1129,42 @@ function migrateJobBlock(
     ...flatSteps,
     ...jobLines.slice(stepsProp.end),
   ];
-  const permFixed = ensurePermissionsInRange(
-    rebuiltJob,
-    1,
-    rebuiltJob.length,
-    jobPropIndent,
-    `job "${jobId}"`,
-    changes,
-    warnings,
-  );
-  return { lines: permFixed.lines, migrated: true };
+  const finalJob = topPerm
+    ? ensureJobPermissions(rebuiltJob, stepsProp.start, jobPropIndent, jobId, topPerm, changes, warnings)
+    : ensurePermissionsInRange(
+        rebuiltJob,
+        1,
+        rebuiltJob.length,
+        jobPropIndent,
+        `job "${jobId}"`,
+        changes,
+        warnings,
+        computeBlockScalarMask(rebuiltJob),
+      ).lines;
+  return { lines: finalJob, migrated: true };
 }
 
 export function migrateWorkflowYaml(input: string): MigrationResult {
   const normalized = input.replace(/\r\n/g, "\n").trimEnd();
   if (!normalized) {
-    const fallback = [
-      "permissions:",
-      "  contents: read",
-      "  id-token: write",
-      "",
-      "steps:",
-      "  - uses: actions/checkout@v4",
-      "  - uses: warmstash/cache@v1",
-    ];
-    const diffLines: DiffLine[] = fallback.map((text) => ({ kind: "add", text: `+ ${text}` }));
     return {
-      updatedYaml: `${fallback.join("\n")}\n`,
-      changed: true,
+      updatedYaml: input,
+      changed: false,
       alreadyConfigured: false,
-      diffLines,
-      revertLines: invertDiffLines(diffLines),
+      diffLines: [],
+      revertLines: [],
       detectedModes: ["auto"],
-      migratedJobs: ["default"],
+      migratedJobs: [],
       skippedJobs: [],
-      changes: ["Added warmstash/cache@v1 with auto-detection and OIDC id-token: write"],
+      changes: [],
       warnings: [],
     };
   }
 
   const originalLines = normalized.split("\n");
+  const blockMask = computeBlockScalarMask(originalLines);
   const detectedModes = detectModesFromText(normalized);
-  if (/uses:\s*['"]?warmstash\/cache@/.test(normalized)) {
+  if (hasActiveLineMatching(originalLines, blockMask, WARMSTASH_CACHE_RE)) {
     return {
       updatedYaml: `${normalized}\n`,
       changed: false,
@@ -893,21 +1179,46 @@ export function migrateWorkflowYaml(input: string): MigrationResult {
     };
   }
 
+  const privilegedTriggers = detectPrivilegedPrTriggers(originalLines, blockMask);
+  if (privilegedTriggers.length > 0) {
+    return {
+      updatedYaml: `${normalized}\n`,
+      changed: false,
+      alreadyConfigured: false,
+      diffLines: originalLines.map((line) => ({ kind: "ctx", text: `  ${line}` })),
+      revertLines: originalLines.map((line) => ({ kind: "ctx", text: `  ${line}` })),
+      detectedModes,
+      migratedJobs: [],
+      skippedJobs: [],
+      changes: [],
+      warnings: [
+        `Skipped automatic migration because workflow triggers on ${privilegedTriggers.join(", ")}. Review untrusted-code boundaries before enabling keyless OIDC (id-token: write).`,
+      ],
+    };
+  }
+
   const changes: string[] = [];
   const warnings: string[] = [];
   const migratedJobs: string[] = [];
   const skippedJobs: string[] = [];
 
   // Find top-level `jobs:` block
-  const topBlocks = parseMapBlocks(originalLines, 0, originalLines.length, 0);
+  const topBlocks = parseMapBlocks(originalLines, 0, originalLines.length, 0, blockMask);
   const jobsBlock = topBlocks.find((b) => b.key === "jobs");
 
   let finalLines: string[];
   if (jobsBlock) {
-    const jobIndent = findFirstChildIndent(originalLines, jobsBlock.start + 1, jobsBlock.end, 1);
+    const topPerm = parseTopLevelPermissions(originalLines, blockMask);
+    const jobIndent = findFirstChildIndent(
+      originalLines,
+      jobsBlock.start + 1,
+      jobsBlock.end,
+      1,
+      blockMask,
+    );
     const jobSpans =
       jobIndent > 0
-        ? parseMapBlocks(originalLines, jobsBlock.start + 1, jobsBlock.end, jobIndent)
+        ? parseMapBlocks(originalLines, jobsBlock.start + 1, jobsBlock.end, jobIndent, blockMask)
         : [];
     const outJobs: string[] = [originalLines[jobsBlock.start]!];
     let cursor = jobsBlock.start + 1;
@@ -918,14 +1229,15 @@ export function migrateWorkflowYaml(input: string): MigrationResult {
         cursor++;
       }
       const rawJob = originalLines.slice(span.start, span.end);
-      const jobPropIndent = findFirstChildIndent(rawJob, 1, rawJob.length, jobIndent + 1);
+      const jobMask = blockMask.slice(span.start, span.end);
+      const jobPropIndent = findFirstChildIndent(rawJob, 1, rawJob.length, jobIndent + 1, jobMask);
       if (jobPropIndent < 0) {
         outJobs.push(...rawJob);
         skippedJobs.push(span.key);
         cursor = span.end;
         continue;
       }
-      const res = migrateJobBlock(span.key, rawJob, jobPropIndent, changes, warnings);
+      const res = migrateJobBlock(span.key, rawJob, jobMask, jobPropIndent, topPerm, changes, warnings);
       outJobs.push(...res.lines);
       if (res.migrated) {
         migratedJobs.push(span.key);
@@ -947,13 +1259,13 @@ export function migrateWorkflowYaml(input: string): MigrationResult {
   } else {
     // Fallback for bare step snippets pasted without `jobs:`
     const synth = ["  job:", "    steps:", ...originalLines.map((l) => `    ${l}`)];
-    const res = migrateJobBlock("default", synth, 4, changes, warnings);
+    const synthMask = computeBlockScalarMask(synth);
+    const res = migrateJobBlock("default", synth, synthMask, 4, null, changes, warnings);
     finalLines = res.migrated ? res.lines.slice(2).map((l) => l.slice(4)) : [...originalLines];
-    if (res.migrated) migratedJobs.push("default");
-  }
-
-  if (migratedJobs.length > 0) {
-    finalLines = ensureTopLevelPermissions(finalLines, changes, warnings);
+    if (res.migrated) {
+      migratedJobs.push("default");
+      finalLines = ensureTopLevelPermissions(finalLines, changes, warnings);
+    }
   }
 
   const diffLines = computeSimpleDiff(originalLines, finalLines);

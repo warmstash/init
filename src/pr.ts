@@ -1,9 +1,81 @@
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
-import { formatDelta, formatDurationMs } from "./ui";
+import {
+  formatDelta,
+  formatDurationMs,
+  hasControlChars,
+  shellQuote,
+  stripControlChars,
+} from "./ui";
 
 export const BENCHMARK_MARKER_START = "<!-- warmstash-benchmark-table:start -->";
 export const BENCHMARK_MARKER_END = "<!-- warmstash-benchmark-table:end -->";
+
+const BRANCH_NAME_RE = /^[A-Za-z0-9._/-]+$/;
+const PR_NUMBER_RE = /^[1-9]\d{0,9}$/;
+const GITHUB_PR_URL_RE =
+  /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d{0,9}\/?$/;
+const SAFE_GITHUB_URL_RE = /^https:\/\/github\.com\/[^\s()<>]+$/;
+
+export function validateBranchName(raw: string, label: string = "branch name"): string {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error(`Invalid ${label}: cannot be empty`);
+  }
+  if (trimmed.length > 200) {
+    throw new Error(`Invalid ${label}: exceeds 200 characters`);
+  }
+  if (
+    trimmed.startsWith("-") ||
+    trimmed.startsWith("/") ||
+    trimmed.endsWith("/") ||
+    trimmed.startsWith(".") ||
+    trimmed.endsWith(".") ||
+    trimmed.includes("..") ||
+    trimmed.includes("//") ||
+    trimmed.includes("@{") ||
+    trimmed.endsWith(".lock") ||
+    !BRANCH_NAME_RE.test(trimmed)
+  ) {
+    throw new Error(`Invalid ${label}: "${trimmed}"`);
+  }
+  return trimmed;
+}
+
+export function validatePrRef(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith("-")) {
+    throw new Error(`Invalid PR reference: "${trimmed}"`);
+  }
+  if (/^\d+$/.test(trimmed)) {
+    if (!PR_NUMBER_RE.test(trimmed)) {
+      throw new Error(`Invalid PR reference: "${trimmed}"`);
+    }
+    return trimmed;
+  }
+  if (GITHUB_PR_URL_RE.test(trimmed)) {
+    return trimmed;
+  }
+  return validateBranchName(trimmed, "PR reference");
+}
+
+function sanitizeMarkdownInline(s: string): string {
+  return stripControlChars(s, "", true)
+    .replace(/\n+/g, " ")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/`/g, "'")
+    .replace(/\[/g, "\\[")
+    .replace(/\]/g, "\\]");
+}
+
+function sanitizeMarkdownTableCell(s: string): string {
+  return sanitizeMarkdownInline(s).replace(/\|/g, "\\|");
+}
+
+function isSafeGithubUrl(url: string | undefined): url is string {
+  return Boolean(url && SAFE_GITHUB_URL_RE.test(url));
+}
 
 export interface WorkflowMigrationSummary {
   file: string;
@@ -76,6 +148,11 @@ export function checkGitRepo(cwd: string): {
   if (originHead.ok && originHead.stdout.startsWith("origin/")) {
     defaultBranch = originHead.stdout.slice("origin/".length);
   }
+  try {
+    defaultBranch = validateBranchName(defaultBranch, "default branch");
+  } catch {
+    defaultBranch = "main";
+  }
 
   return {
     isRepo: true,
@@ -90,7 +167,10 @@ export function resolveUniqueTrialBranch(
   repoRoot: string,
   requested?: string,
 ): string {
-  const base = (requested?.trim() || "try/warmstash-cache").replace(/\s+/g, "-");
+  const base =
+    requested !== undefined
+      ? validateBranchName(requested, "branch name")
+      : "try/warmstash-cache";
   const exists = (name: string) =>
     runCmd("git", ["show-ref", "--verify", "--quiet", `refs/heads/${name}`], repoRoot).ok;
   if (!exists(base)) return base;
@@ -114,16 +194,31 @@ export function createBranchAndCommit(
   files: string[],
   commitMessage: string,
 ): { ok: boolean; sha?: string; error?: string } {
-  const checkout = runCmd("git", ["checkout", "-b", branchName], repoRoot);
+  const validBranch = validateBranchName(branchName, "branch name");
+  const prevRefRes = runCmd("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], repoRoot);
+  const prevHeadRes = runCmd("git", ["rev-parse", "HEAD"], repoRoot);
+  const rollbackBranch = () => {
+    runCmd("git", ["reset", "--mixed", "HEAD"], repoRoot);
+    if (prevRefRes.ok && prevRefRes.stdout) {
+      runCmd("git", ["checkout", prevRefRes.stdout], repoRoot);
+    } else if (prevHeadRes.ok && prevHeadRes.stdout) {
+      runCmd("git", ["checkout", "--detach", prevHeadRes.stdout], repoRoot);
+    }
+    runCmd("git", ["branch", "-D", "--", validBranch], repoRoot);
+  };
+
+  const checkout = runCmd("git", ["checkout", "-b", validBranch], repoRoot);
   if (!checkout.ok) {
-    return { ok: false, error: checkout.stderr || `Failed to create branch ${branchName}` };
+    return { ok: false, error: checkout.stderr || `Failed to create branch ${validBranch}` };
   }
   const add = runCmd("git", ["add", "--", ...files], repoRoot);
   if (!add.ok) {
+    rollbackBranch();
     return { ok: false, error: add.stderr || "Failed to stage workflow files" };
   }
   const commit = runCmd("git", ["commit", "-m", commitMessage], repoRoot);
   if (!commit.ok) {
+    rollbackBranch();
     return { ok: false, error: commit.stderr || "Failed to create commit" };
   }
   const shaRes = runCmd("git", ["rev-parse", "--short=7", "HEAD"], repoRoot);
@@ -185,18 +280,18 @@ export function renderBenchmarkTable(rows: WorkflowBenchmarkRow[]): string {
         : "Pending";
     const run1 =
       row.run1Ms !== undefined
-        ? row.run1Url
+        ? isSafeGithubUrl(row.run1Url)
           ? `[${formatDurationMs(row.run1Ms)}](${row.run1Url})`
           : formatDurationMs(row.run1Ms)
         : "Pending";
     const run2 =
       row.run2Ms !== undefined
-        ? row.run2Url
+        ? isSafeGithubUrl(row.run2Url)
           ? `[${formatDurationMs(row.run2Ms)}](${row.run2Url})`
           : formatDurationMs(row.run2Ms)
         : "Pending";
     const delta = formatDelta(row.baselineMs ?? row.run1Ms, row.run2Ms);
-    lines.push(`| \`${row.file}\` | ${baseline} | ${run1} | ${run2} | **${delta}** |`);
+    lines.push(`| \`${sanitizeMarkdownTableCell(row.file)}\` | ${baseline} | ${run1} | ${run2} | **${delta}** |`);
   }
   return `${BENCHMARK_MARKER_START}\n${lines.join("\n")}\n${BENCHMARK_MARKER_END}`;
 }
@@ -221,11 +316,17 @@ export function renderBenchmarkPrBody(args: {
   branchName: string;
 }): string {
   const changeBullets = args.summaries.flatMap((s) =>
-    s.changes.map((c) => `- \`${s.file}\`: ${c}`),
+    s.changes.map(
+      (c) => `- \`${sanitizeMarkdownInline(s.file)}\`: ${sanitizeMarkdownInline(c)}`,
+    ),
   );
   const warningBullets = args.summaries.flatMap((s) =>
-    s.warnings.map((w) => `- \`${s.file}\`: ${w}`),
+    s.warnings.map(
+      (w) => `- \`${sanitizeMarkdownInline(s.file)}\`: ${sanitizeMarkdownInline(w)}`,
+    ),
   );
+  const revertCmd = `git revert ${shellQuote(args.commitSha)}`;
+  const measureCmd = `npx @warmstash/init --measure ${shellQuote(args.branchName)}`;
 
   const sections = [
     "### Summary",
@@ -244,12 +345,12 @@ export function renderBenchmarkPrBody(args: {
     "- [x] **Runners unchanged:** stays on standard GitHub-hosted runners.",
     "- [x] **Fail-open default:** misses or network hiccups proceed cleanly without blocking CI.",
     "- [x] **Fork-PR isolated:** pull requests never overwrite default-branch caches.",
-    `- [x] **1-commit revert:** run \`git revert ${args.commitSha}\` to restore the original workflow.`,
+    `- [x] **1-commit revert:** run \`${revertCmd}\` to restore the original workflow.`,
     "",
     "### Measure Warm Run",
     "Run 1 seeds the cache. Re-run this PR's checks (or push an empty commit) to measure Run 2 (Warm Hit), or let the CLI update this table automatically:",
     "```bash",
-    `npx @warmstash/init --measure ${args.branchName}`,
+    measureCmd,
     "```",
   ];
 
@@ -271,9 +372,16 @@ export function pushAndCreateDraftPr(args: {
   title: string;
   body: string;
 }): { ok: boolean; prUrl?: string; error?: string } {
-  const push = runCmd("git", ["push", "-u", "origin", args.branchName], args.repoRoot, 60_000);
+  const validBranch = validateBranchName(args.branchName, "branch name");
+  const validBase = validateBranchName(args.baseBranch, "base branch");
+  const push = runCmd(
+    "git",
+    ["push", "-u", "origin", "--", `refs/heads/${validBranch}`],
+    args.repoRoot,
+    60_000,
+  );
   if (!push.ok) {
-    return { ok: false, error: push.stderr || `Failed to push ${args.branchName}` };
+    return { ok: false, error: push.stderr || `Failed to push ${validBranch}` };
   }
   const create = runCmd(
     "gh",
@@ -282,9 +390,9 @@ export function pushAndCreateDraftPr(args: {
       "create",
       "--draft",
       "--base",
-      args.baseBranch,
+      validBase,
       "--head",
-      args.branchName,
+      validBranch,
       "--title",
       args.title,
       "--body",
@@ -315,14 +423,15 @@ export function measureAndUpdatePr(args: {
   prRef: string;
   onLog: (msg: string) => void;
 }): { ok: boolean; rows: WorkflowBenchmarkRow[]; prUrl?: string; error?: string } {
+  const validPrRef = validatePrRef(args.prRef);
   const view = runCmd(
     "gh",
-    ["pr", "view", args.prRef, "--json", "number,url,headRefName,headRefOid,baseRefName,body"],
+    ["pr", "view", "--json", "number,url,headRefName,headRefOid,baseRefName,body", "--", validPrRef],
     args.repoRoot,
     15_000,
   );
   if (!view.ok || !view.stdout) {
-    return { ok: false, rows: [], error: view.stderr || `Could not inspect PR ${args.prRef}` };
+    return { ok: false, rows: [], error: view.stderr || `Could not inspect PR ${validPrRef}` };
   }
 
   let pr: {
@@ -337,6 +446,17 @@ export function measureAndUpdatePr(args: {
     pr = JSON.parse(view.stdout) as typeof pr;
   } catch {
     return { ok: false, rows: [], error: "Unexpected JSON returned by gh pr view" };
+  }
+  if (!Number.isSafeInteger(pr.number) || pr.number <= 0) {
+    return { ok: false, rows: [], error: "Unexpected PR number returned by gh pr view" };
+  }
+  if (
+    typeof pr.headRefName !== "string" ||
+    pr.headRefName.length === 0 ||
+    pr.headRefName.startsWith("-") ||
+    hasControlChars(pr.headRefName)
+  ) {
+    return { ok: false, rows: [], error: "Unexpected PR head branch name returned by gh pr view" };
   }
 
   const listRuns = (): GhRunEntry[] => {
@@ -358,7 +478,12 @@ export function measureAndUpdatePr(args: {
     if (!res.ok || !res.stdout) return [];
     try {
       const parsed = JSON.parse(res.stdout) as GhRunEntry[];
-      return parsed.filter((r) => r.headSha === pr.headRefOid);
+      return parsed.filter(
+        (r) =>
+          r.headSha === pr.headRefOid &&
+          Number.isSafeInteger(r.databaseId) &&
+          r.databaseId > 0,
+      );
     } catch {
       return [];
     }

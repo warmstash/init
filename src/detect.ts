@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+export const MAX_WORKFLOW_BYTES = 1024 * 1024;
+
 export interface WorkspaceScan {
   repoRoot: string;
   detectedMarkers: string[];
@@ -43,6 +45,20 @@ function checkDirForMarkers(dir: string, found: Set<string>): void {
   }
 }
 
+function isRealDirectory(p: string): boolean {
+  try {
+    const st = fs.lstatSync(p);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isPathInside(parentReal: string, childReal: string): boolean {
+  const rel = path.relative(parentReal, childReal);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
 export function scanWorkspace(repoRoot: string, workflowFilter?: string): WorkspaceScan {
   const found = new Set<string>();
   checkDirForMarkers(repoRoot, found);
@@ -51,7 +67,12 @@ export function scanWorkspace(repoRoot: string, workflowFilter?: string): Worksp
   try {
     const entries = fs.readdirSync(repoRoot, { withFileTypes: true });
     for (const entry of entries) {
-      if (!entry.isDirectory() || IGNORE_DIRS.has(entry.name) || entry.name.startsWith(".")) {
+      if (
+        entry.isSymbolicLink() ||
+        !entry.isDirectory() ||
+        IGNORE_DIRS.has(entry.name) ||
+        entry.name.startsWith(".")
+      ) {
         continue;
       }
       checkDirForMarkers(path.join(repoRoot, entry.name), found);
@@ -64,14 +85,37 @@ export function scanWorkspace(repoRoot: string, workflowFilter?: string): Worksp
     found.delete("python");
   }
 
-  const wfDir = path.join(repoRoot, ".github", "workflows");
+  const githubDir = path.join(repoRoot, ".github");
+  const wfDir = path.join(githubDir, "workflows");
   let workflowFiles: string[] = [];
-  if (fs.existsSync(wfDir) && fs.statSync(wfDir).isDirectory()) {
-    workflowFiles = fs
-      .readdirSync(wfDir)
-      .filter((name) => /\.(yml|yaml)$/i.test(name))
-      .sort()
-      .map((name) => path.posix.join(".github", "workflows", name));
+  if (isRealDirectory(githubDir) && isRealDirectory(wfDir)) {
+    try {
+      const realRoot = fs.realpathSync(repoRoot);
+      const realWfDir = fs.realpathSync(wfDir);
+      if (isPathInside(realRoot, realWfDir)) {
+        workflowFiles = fs
+          .readdirSync(wfDir, { withFileTypes: true })
+          .filter((entry) => {
+            if (entry.isSymbolicLink() || !entry.isFile() || !/\.(yml|yaml)$/i.test(entry.name)) {
+              return false;
+            }
+            const fullPath = path.join(wfDir, entry.name);
+            try {
+              const st = fs.lstatSync(fullPath);
+              if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_WORKFLOW_BYTES) {
+                return false;
+              }
+              return isPathInside(realWfDir, fs.realpathSync(fullPath));
+            } catch {
+              return false;
+            }
+          })
+          .map((entry) => path.posix.join(".github", "workflows", entry.name))
+          .sort();
+      }
+    } catch {
+      workflowFiles = [];
+    }
   }
 
   if (workflowFilter) {

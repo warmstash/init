@@ -40,8 +40,79 @@ export function formatKvLedger(
   return rows.map(([k, v]) => `  ${p.dim(k.padEnd(width))}  ${v}`).join("\n");
 }
 
+export function hasControlChars(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+export function stripControlChars(
+  s: string,
+  replacement: string = "",
+  keepTabNewline: boolean = false,
+): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    const isCtl = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    if (isCtl && !(keepTabNewline && (code === 0x09 || code === 0x0a))) {
+      out += replacement;
+    } else {
+      out += s[i]!;
+    }
+  }
+  return out;
+}
+
+export function sanitizeTerminalText(s: string): string {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code === 0x1b) {
+      const next = s.charCodeAt(i + 1);
+      if (next === 0x5d) {
+        // OSC sequence: ESC ] ... (BEL | ESC \)
+        i += 2;
+        while (i < s.length) {
+          const c = s.charCodeAt(i);
+          if (c === 0x07) break;
+          if (c === 0x1b && s.charCodeAt(i + 1) === 0x5c) {
+            i++;
+            break;
+          }
+          i++;
+        }
+        continue;
+      }
+      if (next === 0x5b) {
+        // CSI sequence: ESC [ [0-?]* [ -/]* [@-~]
+        i += 2;
+        while (i < s.length && s.charCodeAt(i) >= 0x30 && s.charCodeAt(i) <= 0x3f) i++;
+        while (i < s.length && s.charCodeAt(i) >= 0x20 && s.charCodeAt(i) <= 0x2f) i++;
+        if (i < s.length && s.charCodeAt(i) >= 0x40 && s.charCodeAt(i) <= 0x7e) {
+          continue;
+        }
+        i--;
+        continue;
+      }
+      continue;
+    }
+    const isCtl = code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+    if (isCtl && code !== 0x09 && code !== 0x0a) continue;
+    out += s[i]!;
+  }
+  return out;
+}
+
+export function shellQuote(arg: string): string {
+  if (/^[A-Za-z0-9._/@:-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
 export function colorizeUnifiedDiff(diffText: string, p: Palette): string {
-  return diffText
+  return sanitizeTerminalText(diffText)
     .split("\n")
     .map((line) => {
       if (line.startsWith("+++") || line.startsWith("---")) return p.bold(line);

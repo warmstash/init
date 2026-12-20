@@ -33,7 +33,7 @@ npx @warmstash/init --measure try/warmstash-cache
 - Replaces `Swatinem/rust-cache@*` (dropping rust-cache-only `with:` inputs) — see [WarmStash vs. `Swatinem/rust-cache`](https://warmstash.com/vs/rust-cache/) and [stopping Cargo rebuilds in GitHub Actions](https://warmstash.com/guides/cargo-rebuilds-github-actions/)
 - Strips `cache:` / `cache-dependency-path:` from `actions/setup-node` and `actions/setup-python` — see [GitHub Actions monorepo caching](https://warmstash.com/guides/github-actions-monorepo-cache/) and the [`pnpm` preset](https://warmstash.com/presets/pnpm/)
 - Sets `cache: false` on `actions/setup-go` ([Go preset](https://warmstash.com/presets/go/)) and `enable-cache: false` on `astral-sh/setup-uv` ([Python `uv` & `.venv` caching](https://warmstash.com/guides/python-uv-venv-github-actions-cache/))
-- Adds `permissions: { contents: read, id-token: write }` at top level and inside any migrated job overriding `permissions:`
+- Adds `permissions: { contents: read, id-token: write }` only at job level on migrated jobs (preserving top-level `permissions: {}` and existing workflow scopes), and skips `pull_request_target`, `workflow_run`, and `issue_comment` workflows with a warning
 - Leaves already-configured `warmstash/cache@` workflows untouched (idempotent)
 
 ## Safety

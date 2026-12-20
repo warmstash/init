@@ -12,6 +12,8 @@ import {
   pushAndCreateDraftPr,
   renderBenchmarkPrBody,
   resolveUniqueTrialBranch,
+  validateBranchName,
+  validatePrRef,
   type WorkflowBenchmarkRow,
   type WorkflowMigrationSummary,
 } from "./pr";
@@ -22,9 +24,11 @@ import {
   formatDurationMs,
   formatHeader,
   formatKvLedger,
+  sanitizeTerminalText,
+  shellQuote,
 } from "./ui";
 
-const VERSION = "0.1.2";
+const VERSION = "0.1.3";
 
 interface CliOptions {
   help: boolean;
@@ -67,23 +71,33 @@ function parseArgs(argv: string[]): CliOptions {
     else if (arg === "--revert-diff") opts.revertDiff = true;
     else if (arg === "-y" || arg === "--yes") opts.yes = true;
     else if (arg === "--json") opts.json = true;
-    else if (arg === "--measure" && argv[i + 1]) {
-      opts.measurePr = argv[++i]!;
+    else if (arg === "--measure") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("Missing value for --measure");
+      opts.measurePr = validatePrRef(argv[++i]!);
     } else if (arg.startsWith("--measure=")) {
-      opts.measurePr = arg.slice("--measure=".length);
-    } else if (arg === "--workflow" && argv[i + 1]) {
+      const val = arg.slice("--measure=".length);
+      if (!val) throw new Error("Missing value for --measure");
+      opts.measurePr = validatePrRef(val);
+    } else if (arg === "--workflow") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("Missing value for --workflow");
       opts.workflow = argv[++i]!;
     } else if (arg.startsWith("--workflow=")) {
-      opts.workflow = arg.slice("--workflow=".length);
+      const val = arg.slice("--workflow=".length);
+      if (!val) throw new Error("Missing value for --workflow");
+      opts.workflow = val;
     } else if (arg === "--branch") {
       opts.createBranch = true;
       const next = argv[i + 1];
       if (next && !next.startsWith("-")) {
-        opts.branch = argv[++i]!;
+        opts.branch = validateBranchName(argv[++i]!, "branch name");
       }
     } else if (arg.startsWith("--branch=")) {
       opts.createBranch = true;
-      opts.branch = arg.slice("--branch=".length);
+      const val = arg.slice("--branch=".length);
+      if (!val) throw new Error("Missing value for --branch");
+      opts.branch = validateBranchName(val, "branch name");
     } else {
       throw new Error(`Unknown option: ${arg} (run with --help for usage)`);
     }
@@ -125,6 +139,21 @@ interface PlannedFile {
   absPath: string;
   original: string;
   result: MigrationResult;
+}
+
+function writeWorkflowFileSafely(repoRoot: string, absPath: string, content: string): void {
+  const wfDir = path.join(repoRoot, ".github", "workflows");
+  const realWfDir = fs.realpathSync(wfDir);
+  const st = fs.lstatSync(absPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Refusing to write non-regular workflow file: ${absPath}`);
+  }
+  const realTarget = fs.realpathSync(absPath);
+  const rel = path.relative(realWfDir, realTarget);
+  if (rel === "" || rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error(`Refusing to write workflow file outside .github/workflows: ${absPath}`);
+  }
+  fs.writeFileSync(absPath, content, "utf8");
 }
 
 async function promptInteractiveMode(ghReady: boolean): Promise<"benchmark-pr" | "branch" | "apply" | "exit"> {
@@ -268,7 +297,7 @@ async function main(): Promise<void> {
     console.log(
       formatKvLedger(
         [
-          ["Repo", path.basename(scanRoot)],
+          ["Repo", sanitizeTerminalText(path.basename(scanRoot))],
           ["Detected", scan.detectedMarkers.length > 0 ? scan.detectedMarkers.join(", ") : "auto"],
           ["Workflows", `${plans.length} scanned · ${changedPlans.length} to update${alreadyPlans.length > 0 ? ` · ${alreadyPlans.length} already configured` : ""}`],
         ],
@@ -278,22 +307,34 @@ async function main(): Promise<void> {
     console.log("");
 
     if (changedPlans.length === 0) {
+      const skippedWarnings = plans.flatMap((pl) =>
+        pl.result.warnings.map((w) => ({ file: pl.relPath, warning: w })),
+      );
       if (alreadyPlans.length > 0) {
         console.log(p.green("  All matching workflows already use warmstash/cache@v1."));
-      } else {
+      } else if (skippedWarnings.length === 0) {
         console.log(p.dim("  No matching cache or build jobs needed migration."));
+      }
+      if (skippedWarnings.length > 0) {
+        console.log(p.amber("  Skipped workflow(s) requiring manual review:"));
+        for (const item of skippedWarnings) {
+          console.log(
+            `    ${p.amber("!")} ${sanitizeTerminalText(item.file)}: ${sanitizeTerminalText(item.warning)}`,
+          );
+        }
       }
       return;
     }
 
     for (const pl of changedPlans) {
-      const label = opts.revertDiff ? `${pl.relPath} (1-commit revert preview)` : pl.relPath;
+      const safeRel = sanitizeTerminalText(pl.relPath);
+      const label = opts.revertDiff ? `${safeRel} (1-commit revert preview)` : safeRel;
       console.log(`  ${p.bold(label)}`);
       for (const c of pl.result.changes) {
-        console.log(`    ${p.dim("·")} ${c}`);
+        console.log(`    ${p.dim("·")} ${sanitizeTerminalText(c)}`);
       }
       for (const w of pl.result.warnings) {
-        console.log(`    ${p.amber("!")} ${w}`);
+        console.log(`    ${p.amber("!")} ${sanitizeTerminalText(w)}`);
       }
       const diff = formatUnifiedDiff(
         pl.relPath,
@@ -306,6 +347,18 @@ async function main(): Promise<void> {
             .split("\n")
             .map((l) => `    ${l}`)
             .join("\n"),
+        );
+      }
+      console.log("");
+    }
+    const unchangedWarnings = plans
+      .filter((pl) => !pl.result.changed && pl.result.warnings.length > 0)
+      .flatMap((pl) => pl.result.warnings.map((w) => ({ file: pl.relPath, warning: w })));
+    if (unchangedWarnings.length > 0) {
+      console.log(p.amber("  Skipped workflow(s) requiring manual review:"));
+      for (const item of unchangedWarnings) {
+        console.log(
+          `    ${p.amber("!")} ${sanitizeTerminalText(item.file)}: ${sanitizeTerminalText(item.warning)}`,
         );
       }
       console.log("");
@@ -350,7 +403,7 @@ async function main(): Promise<void> {
 
   if (mode === "apply") {
     for (const pl of changedPlans) {
-      fs.writeFileSync(pl.absPath, pl.result.updatedYaml, "utf8");
+      writeWorkflowFileSafely(scanRoot, pl.absPath, pl.result.updatedYaml);
     }
     if (opts.json) {
       console.log(
@@ -383,7 +436,7 @@ async function main(): Promise<void> {
 
   const branchName = resolveUniqueTrialBranch(scanRoot, opts.branch);
   for (const pl of changedPlans) {
-    fs.writeFileSync(pl.absPath, pl.result.updatedYaml, "utf8");
+    writeWorkflowFileSafely(scanRoot, pl.absPath, pl.result.updatedYaml);
   }
 
   const commitMsg =
@@ -399,11 +452,14 @@ async function main(): Promise<void> {
   if (!commitRes.ok) {
     // Restore original files if git branch/commit failed
     for (const pl of changedPlans) {
-      fs.writeFileSync(pl.absPath, pl.original, "utf8");
+      writeWorkflowFileSafely(scanRoot, pl.absPath, pl.original);
     }
     throw new Error(commitRes.error || "Failed to commit workflow changes");
   }
   const commitSha = commitRes.sha ?? "HEAD";
+  const quotedBranch = shellQuote(branchName);
+  const quotedBase = shellQuote(git.defaultBranch);
+  const quotedSha = shellQuote(commitSha);
 
   if (mode === "branch") {
     if (opts.json) {
@@ -414,13 +470,13 @@ async function main(): Promise<void> {
           branch: branchName,
           commit: commitSha,
           files: changedPlans.map((pl) => pl.relPath),
-          revertCommand: `git revert ${commitSha}`,
+          revertCommand: `git revert ${quotedSha}`,
         }),
       );
       return;
     }
     console.log(p.green(`  Committed ${changedPlans.length} file(s) on branch "${branchName}" (${commitSha}).`));
-    console.log(`  Undo anytime: ${p.bold(`git revert ${commitSha}`)}`);
+    console.log(`  Undo anytime: ${p.bold(`git revert ${quotedSha}`)}`);
     return;
   }
 
@@ -466,10 +522,10 @@ async function main(): Promise<void> {
           commit: commitSha,
           prCreated: false,
           files: changedPlans.map((pl) => pl.relPath),
-          revertCommand: `git revert ${commitSha}`,
+          revertCommand: `git revert ${quotedSha}`,
           nextCommands: [
-            `git push -u origin ${branchName}`,
-            `gh pr create --draft --base ${git.defaultBranch} --head ${branchName} --title "${prTitle}"`,
+            `git push -u origin -- ${shellQuote(`refs/heads/${branchName}`)}`,
+            `gh pr create --draft --base ${quotedBase} --head ${quotedBranch} --title "${prTitle}"`,
           ],
         }),
       );
@@ -485,11 +541,11 @@ async function main(): Promise<void> {
           : "  GitHub CLI (`gh`) not found; push and open a draft PR with:",
       ),
     );
-    console.log(`    git push -u origin ${branchName}`);
+    console.log(`    git push -u origin -- ${shellQuote(`refs/heads/${branchName}`)}`);
     console.log(
-      `    gh pr create --draft --base ${git.defaultBranch} --head ${branchName} --title "${prTitle}"`,
+      `    gh pr create --draft --base ${quotedBase} --head ${quotedBranch} --title "${prTitle}"`,
     );
-    console.log(`\n  Undo anytime: ${p.bold(`git revert ${commitSha}`)}`);
+    console.log(`\n  Undo anytime: ${p.bold(`git revert ${quotedSha}`)}`);
     return;
   }
 
@@ -511,7 +567,7 @@ async function main(): Promise<void> {
       repoRoot: scanRoot,
       prRef: prRes.prUrl,
       onLog: (msg) => {
-        if (!opts.json) console.log(`  ${p.dim(msg)}`);
+        if (!opts.json) console.log(`  ${p.dim(sanitizeTerminalText(msg))}`);
       },
     });
     if (opts.json) {
@@ -524,7 +580,7 @@ async function main(): Promise<void> {
           prCreated: true,
           prUrl: prRes.prUrl,
           measured,
-          revertCommand: `git revert ${commitSha}`,
+          revertCommand: `git revert ${quotedSha}`,
         }),
       );
       return;
@@ -533,13 +589,13 @@ async function main(): Promise<void> {
     if (measured.ok) {
       for (const row of measured.rows) {
         console.log(
-          `    ${row.file}  cold=${formatDurationMs(row.run1Ms)}  warm=${formatDurationMs(row.run2Ms)}  ${p.bold(formatDelta(row.baselineMs ?? row.run1Ms, row.run2Ms))}`,
+          `    ${sanitizeTerminalText(row.file)}  cold=${formatDurationMs(row.run1Ms)}  warm=${formatDurationMs(row.run2Ms)}  ${p.bold(formatDelta(row.baselineMs ?? row.run1Ms, row.run2Ms))}`,
         );
       }
     } else if (measured.error) {
-      console.log(`  ${p.amber("!")} ${measured.error}`);
+      console.log(`  ${p.amber("!")} ${sanitizeTerminalText(measured.error)}`);
     }
-    console.log(`\n  Revert anytime: ${p.bold(`git revert ${commitSha}`)}`);
+    console.log(`\n  Revert anytime: ${p.bold(`git revert ${quotedSha}`)}`);
     return;
   }
 
@@ -552,7 +608,7 @@ async function main(): Promise<void> {
         commit: commitSha,
         prCreated: true,
         prUrl: prRes.prUrl,
-        revertCommand: `git revert ${commitSha}`,
+        revertCommand: `git revert ${quotedSha}`,
       }),
     );
     return;
@@ -560,9 +616,9 @@ async function main(): Promise<void> {
 
   console.log(p.green(`  Opened draft benchmark PR: ${prRes.prUrl}`));
   console.log(
-    `  Measure Run 1 (seed) & Run 2 (warm): ${p.bold(`npx @warmstash/init --measure ${branchName}`)}`,
+    `  Measure Run 1 (seed) & Run 2 (warm): ${p.bold(`npx @warmstash/init --measure ${quotedBranch}`)}`,
   );
-  console.log(`  Revert anytime: ${p.bold(`git revert ${commitSha}`)}`);
+  console.log(`  Revert anytime: ${p.bold(`git revert ${quotedSha}`)}`);
 }
 
 main().catch((err: unknown) => {

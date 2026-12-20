@@ -7,8 +7,10 @@ import {
   renderBenchmarkPrBody,
   renderBenchmarkTable,
   replaceBenchmarkTable,
+  validateBranchName,
+  validatePrRef,
 } from "../src/pr";
-import { formatDelta, formatDurationMs } from "../src/ui";
+import { formatDelta, formatDurationMs, sanitizeTerminalText, shellQuote } from "../src/ui";
 
 test("computeMedian handles odd, even, and empty arrays", () => {
   assert.equal(computeMedian([]), undefined);
@@ -74,4 +76,73 @@ test("renderBenchmarkPrBody and replaceBenchmarkTable update receipt in place", 
   assert.match(updated, /\[1m 36s\]\(https:\/\/github\.com\/org\/repo\/actions\/runs\/2\)/);
   assert.match(updated, /-2m 24s \(60% faster\)/);
   assert.match(updated, /git revert abc1234/, "surrounding PR body preserved");
+});
+
+test("validateBranchName and validatePrRef reject flags and shell/ref metacharacters", () => {
+  assert.equal(validateBranchName("try/warmstash-cache"), "try/warmstash-cache");
+  assert.equal(validateBranchName("feat/test-1.2"), "feat/test-1.2");
+  for (const bad of [
+    "",
+    "--upload-pack=evil",
+    "-foo",
+    "a..b",
+    "a//b",
+    "a$(id)",
+    "a`id`",
+    "a;id",
+    "has space",
+    "foo.lock",
+    "/leading",
+    "trailing/",
+  ]) {
+    assert.throws(() => validateBranchName(bad), /Invalid branch name/);
+  }
+
+  assert.equal(validatePrRef("42"), "42");
+  assert.equal(validatePrRef("try/warmstash-cache"), "try/warmstash-cache");
+  assert.equal(
+    validatePrRef("https://github.com/warmstash/init/pull/12"),
+    "https://github.com/warmstash/init/pull/12",
+  );
+  for (const bad of ["--repo=attacker/repo", "-R", "0", "https://evil.example/org/repo/pull/1"]) {
+    assert.throws(() => validatePrRef(bad), /Invalid PR reference/);
+  }
+});
+
+test("shellQuote, sanitizeTerminalText, and markdown/URL escaping neutralize untrusted values", () => {
+  assert.equal(shellQuote("try/warmstash-cache"), "try/warmstash-cache");
+  assert.equal(shellQuote("foo$(bar)'baz"), "'foo$(bar)'\\''baz'");
+
+  const dirtyTerm = "hello \x1b[31mred\x1b[0m \x1b]52;c;ZXZpbA==\x07world\x00!";
+  assert.equal(sanitizeTerminalText(dirtyTerm), "hello red world!");
+
+  const table = renderBenchmarkTable([
+    {
+      file: ".github/workflows/ci|evil<script>.yml",
+      run1Ms: 5000,
+      run1Url: "javascript:alert(1)",
+      run2Ms: 2000,
+      run2Url: "https://github.com/org/repo/actions/runs/9",
+    },
+  ]);
+  assert.match(table, /ci\\\|evil&lt;script&gt;\.yml/);
+  assert.doesNotMatch(table, /javascript:alert/);
+  assert.match(table, /\[2s\]\(https:\/\/github\.com\/org\/repo\/actions\/runs\/9\)/);
+
+  const body = renderBenchmarkPrBody({
+    commitSha: "abc1234",
+    branchName: "a$(id)",
+    summaries: [
+      {
+        file: "ci.yml",
+        migratedJobs: ["build"],
+        changes: ["note <img src=x> `tick` [link](https://evil.example)"],
+        warnings: ["warn\nnewline"],
+      },
+    ],
+    benchmarkRows: [{ file: "ci.yml" }],
+  });
+  assert.match(body, /npx @warmstash\/init --measure 'a\$\(id\)'/);
+  assert.match(body, /&lt;img src=x&gt; 'tick' \\\[link\\\]/);
+  assert.match(body, /warn newline/);
 });

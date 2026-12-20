@@ -126,3 +126,36 @@ test("CLI --apply edits workflow in place", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("CLI ignores symlinked workflow files and refuses unsafe branch/measure flags", () => {
+  const dir = initTempGitRepo();
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "warmstash-outside-"));
+  const outsideFile = path.join(outsideDir, "secret.yml");
+  const originalOutside = `name: External\non: [push]\njobs:\n  x:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/cache@v4\n`;
+  fs.writeFileSync(outsideFile, originalOutside, "utf8");
+  fs.symlinkSync(outsideFile, path.join(dir, ".github", "workflows", "evil.yml"));
+  try {
+    const dry = runCli(["--dry-run", "--json"], dir);
+    assert.equal(dry.status, 0, dry.stderr);
+    const parsed = JSON.parse(dry.stdout) as { workflows: Array<{ file: string }> };
+    assert.deepEqual(
+      parsed.workflows.map((w) => w.file),
+      [".github/workflows/ci.yml"],
+    );
+
+    const apply = runCli(["--apply"], dir);
+    assert.equal(apply.status, 0, apply.stderr);
+    assert.equal(fs.readFileSync(outsideFile, "utf8"), originalOutside);
+
+    const badBranch = runCli(["--branch=--upload-pack=evil"], dir);
+    assert.equal(badBranch.status, 1);
+    assert.match(badBranch.stderr, /Invalid branch name/);
+
+    const badMeasure = runCli(["--measure=--repo=attacker/repo"], dir);
+    assert.equal(badMeasure.status, 1);
+    assert.match(badMeasure.stderr, /Invalid PR reference/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+});
