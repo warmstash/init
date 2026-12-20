@@ -229,7 +229,7 @@ export function renderBenchmarkPrBody(args: {
 
   const sections = [
     "### Summary",
-    "Isolated trial PR to benchmark `warmstash/cache@v1` against our current GitHub Actions cache without changing runners, lockfiles, or `main`.",
+    "Isolated trial PR to benchmark [WarmStash](https://warmstash.com/) (`warmstash/cache@v1`) against our current GitHub Actions cache without changing runners, lockfiles, or `main`.",
     "",
     "### Changes",
     changeBullets.length > 0
@@ -240,7 +240,7 @@ export function renderBenchmarkPrBody(args: {
     renderBenchmarkTable(args.benchmarkRows),
     "",
     "### Safety & Rollback Guarantees",
-    "- [x] **Zero API secrets:** uses short-lived GitHub OIDC (`permissions: id-token: write`).",
+    "- [x] **Zero API secrets:** uses short-lived GitHub OIDC (`permissions: id-token: write`) — [Security & OIDC docs](https://warmstash.com/safety/).",
     "- [x] **Runners unchanged:** stays on standard GitHub-hosted runners.",
     "- [x] **Fail-open default:** misses or network hiccups proceed cleanly without blocking CI.",
     "- [x] **Fork-PR isolated:** pull requests never overwrite default-branch caches.",
@@ -259,7 +259,7 @@ export function renderBenchmarkPrBody(args: {
 
   sections.push(
     "",
-    "<sub>Generated locally by `npx @warmstash/init --benchmark-pr` (zero source code uploaded).</sub>",
+    "<sub>Generated locally by [`@warmstash/init`](https://www.npmjs.com/package/@warmstash/init) (zero source code uploaded) · [warmstash.com](https://warmstash.com/) · [Benchmarks](https://warmstash.com/benchmarks/) · [Docs](https://warmstash.com/docs/)</sub>",
   );
   return sections.join("\n");
 }

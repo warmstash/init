@@ -24,7 +24,7 @@ import {
   formatKvLedger,
 } from "./ui";
 
-const VERSION = "0.1.1";
+const VERSION = "0.1.2";
 
 interface CliOptions {
   help: boolean;
@@ -115,6 +115,8 @@ Options:
   --json                Print machine-readable JSON summary
   -v, --version         Print version
   -h, --help            Print this help
+
+Docs: https://warmstash.com/docs/  ·  Security: https://warmstash.com/safety/  ·  Browser migrator: https://warmstash.com/migrate/
 `;
 }
 

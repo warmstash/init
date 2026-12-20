@@ -50,6 +50,11 @@ test("renderBenchmarkPrBody and replaceBenchmarkTable update receipt in place", 
 
   assert.match(initialBody, /git revert abc1234/);
   assert.match(initialBody, /4m 0s \(5 runs\)/);
+  assert.match(initialBody, /https:\/\/warmstash\.com\//);
+  assert.match(initialBody, /https:\/\/warmstash\.com\/safety\//);
+  assert.match(initialBody, /https:\/\/warmstash\.com\/benchmarks\//);
+  assert.match(initialBody, /https:\/\/warmstash\.com\/docs\//);
+  assert.match(initialBody, /https:\/\/www\.npmjs\.com\/package\/@warmstash\/init/);
   assert.ok(initialBody.includes(BENCHMARK_MARKER_START));
   assert.ok(initialBody.includes(BENCHMARK_MARKER_END));
 
