@@ -24,6 +24,9 @@ npx @warmstash/init --benchmark-pr --wait
 
 # Measure an existing benchmark PR later
 npx @warmstash/init --measure try/warmstash-cache
+
+# Scaffold project-level local @warmstash/mcp configs (.mcp.json, .vscode/mcp.json, .codex/config.toml, .agents/plugins/warmstash/)
+npx @warmstash/init --mcp --apply
 ```
 
 ## What It Updates

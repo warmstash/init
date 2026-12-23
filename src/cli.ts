@@ -2,6 +2,14 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline/promises";
 import { scanWorkspace } from "./detect";
+import {
+  applyProjectMcpConfigs,
+  DEFAULT_MCP_CLIENTS,
+  parseMcpClients,
+  planProjectMcpConfigs,
+  type McpClientId,
+  type PlannedMcpFile,
+} from "./mcp";
 import { formatUnifiedDiff, migrateWorkflowYaml, type MigrationResult } from "./migrator";
 import {
   checkGitRepo,
@@ -41,6 +49,8 @@ interface CliOptions {
   branch?: string;
   createBranch: boolean;
   workflow?: string;
+  mcp: boolean;
+  mcpClients?: McpClientId[];
   revertDiff: boolean;
   yes: boolean;
   json: boolean;
@@ -55,6 +65,7 @@ function parseArgs(argv: string[]): CliOptions {
     benchmarkPr: false,
     wait: false,
     createBranch: false,
+    mcp: false,
     revertDiff: false,
     yes: false,
     json: false,
@@ -87,6 +98,18 @@ function parseArgs(argv: string[]): CliOptions {
       const val = arg.slice("--workflow=".length);
       if (!val) throw new Error("Missing value for --workflow");
       opts.workflow = val;
+    } else if (arg === "--mcp") {
+      opts.mcp = true;
+    } else if (arg === "--mcp-clients") {
+      const next = argv[i + 1];
+      if (!next) throw new Error("Missing value for --mcp-clients");
+      opts.mcp = true;
+      opts.mcpClients = parseMcpClients(argv[++i]!);
+    } else if (arg.startsWith("--mcp-clients=")) {
+      const val = arg.slice("--mcp-clients=".length);
+      if (!val) throw new Error("Missing value for --mcp-clients");
+      opts.mcp = true;
+      opts.mcpClients = parseMcpClients(val);
     } else if (arg === "--branch") {
       opts.createBranch = true;
       const next = argv[i + 1];
@@ -124,6 +147,8 @@ Modes:
 
 Options:
   --workflow <match>    Only scan workflow files matching <match> (e.g., ci.yml)
+  --mcp                 Scaffold project-level local @warmstash/mcp configs
+  --mcp-clients <csv>   Target clients (${DEFAULT_MCP_CLIENTS.join(",")},all)
   --revert-diff         Display the 1-commit revert diff instead of forward diff
   -y, --yes             Skip interactive confirmation prompts
   --json                Print machine-readable JSON summary
@@ -232,7 +257,12 @@ async function main(): Promise<void> {
   }
 
   const scan = scanWorkspace(scanRoot, opts.workflow);
-  if (scan.workflowFiles.length === 0) {
+  const mcpPlans: PlannedMcpFile[] = opts.mcp
+    ? planProjectMcpConfigs(scanRoot, opts.mcpClients)
+    : [];
+  const changedMcpPlans = mcpPlans.filter((m) => m.status !== "unchanged");
+
+  if (scan.workflowFiles.length === 0 && !opts.mcp) {
     if (opts.json) {
       console.log(
         JSON.stringify({
@@ -262,14 +292,19 @@ async function main(): Promise<void> {
 
   const changedPlans = plans.filter((pl) => pl.result.changed);
   const alreadyPlans = plans.filter((pl) => pl.result.alreadyConfigured);
+  const hasAnyChanges = changedPlans.length > 0 || changedMcpPlans.length > 0;
   const gh = detectGhAvailability(scanRoot);
 
-  if (opts.json && (opts.dryRun || changedPlans.length === 0 || (!opts.apply && !opts.createBranch && !opts.benchmarkPr))) {
+  const summarizeMcpPlans = () =>
+    mcpPlans.map((m) => ({ client: m.client, file: m.relPath, status: m.status }));
+
+  if (opts.json && (opts.dryRun || !hasAnyChanges || (!opts.apply && !opts.createBranch && !opts.benchmarkPr))) {
     console.log(
       JSON.stringify(
         {
           repoRoot: scanRoot,
           detectedMarkers: scan.detectedMarkers,
+          changed: hasAnyChanges,
           workflows: plans.map((pl) => ({
             file: pl.relPath,
             changed: pl.result.changed,
@@ -284,6 +319,7 @@ async function main(): Promise<void> {
               opts.revertDiff ? pl.result.revertLines : pl.result.diffLines,
             ),
           })),
+          ...(opts.mcp ? { mcp: summarizeMcpPlans() } : {}),
         },
         null,
         2,
@@ -312,7 +348,7 @@ async function main(): Promise<void> {
       );
       if (alreadyPlans.length > 0) {
         console.log(p.green("  All matching workflows already use warmstash/cache@v1."));
-      } else if (skippedWarnings.length === 0) {
+      } else if (skippedWarnings.length === 0 && !opts.mcp) {
         console.log(p.dim("  No matching cache or build jobs needed migration."));
       }
       if (skippedWarnings.length > 0) {
@@ -323,7 +359,7 @@ async function main(): Promise<void> {
           );
         }
       }
-      return;
+      if (!opts.mcp) return;
     }
 
     for (const pl of changedPlans) {
@@ -363,11 +399,24 @@ async function main(): Promise<void> {
       }
       console.log("");
     }
+    if (opts.mcp) {
+      console.log(`  ${p.bold("Project MCP configs (@warmstash/mcp)")}`);
+      for (const m of mcpPlans) {
+        console.log(`    ${p.dim("·")} [${m.status}] ${m.client}: ${sanitizeTerminalText(m.relPath)}`);
+      }
+      console.log("");
+    }
   }
 
-  if (changedPlans.length === 0) {
+  if (!hasAnyChanges) {
     if (opts.json) {
-      console.log(JSON.stringify({ changed: false, message: "No changes required" }));
+      console.log(
+        JSON.stringify({
+          changed: false,
+          message: "No changes required",
+          ...(opts.mcp ? { mcp: summarizeMcpPlans() } : {}),
+        }),
+      );
     }
     return;
   }
@@ -405,22 +454,34 @@ async function main(): Promise<void> {
     for (const pl of changedPlans) {
       writeWorkflowFileSafely(scanRoot, pl.absPath, pl.result.updatedYaml);
     }
+    const writtenMcp = opts.mcp ? applyProjectMcpConfigs(scanRoot, changedMcpPlans) : [];
     if (opts.json) {
       console.log(
         JSON.stringify({
           mode: "apply",
           changed: true,
-          files: changedPlans.map((pl) => pl.relPath),
+          files: [
+            ...changedPlans.map((pl) => pl.relPath),
+            ...writtenMcp.map((m) => m.relPath),
+          ],
+          ...(opts.mcp ? { mcp: summarizeMcpPlans() } : {}),
         }),
       );
       return;
     }
-    console.log(
-      p.green(`  Updated ${changedPlans.length} workflow file(s) in working tree.`),
-    );
-    console.log(
-      p.dim("  Commit on a trial branch and run twice: Run 1 seeds cache, Run 2 measures warm hit."),
-    );
+    if (changedPlans.length > 0) {
+      console.log(
+        p.green(`  Updated ${changedPlans.length} workflow file(s) in working tree.`),
+      );
+      console.log(
+        p.dim("  Commit on a trial branch and run twice: Run 1 seeds cache, Run 2 measures warm hit."),
+      );
+    }
+    if (writtenMcp.length > 0) {
+      console.log(
+        p.green(`  Scaffolded ${writtenMcp.length} project MCP config file(s).`),
+      );
+    }
     return;
   }
 
@@ -438,6 +499,11 @@ async function main(): Promise<void> {
   for (const pl of changedPlans) {
     writeWorkflowFileSafely(scanRoot, pl.absPath, pl.result.updatedYaml);
   }
+  const writtenMcp = opts.mcp ? applyProjectMcpConfigs(scanRoot, changedMcpPlans) : [];
+  const allChangedFiles = [
+    ...changedPlans.map((pl) => pl.relPath),
+    ...writtenMcp.map((m) => m.relPath),
+  ];
 
   const commitMsg =
     mode === "benchmark-pr"
@@ -446,7 +512,7 @@ async function main(): Promise<void> {
   const commitRes = createBranchAndCommit(
     scanRoot,
     branchName,
-    changedPlans.map((pl) => pl.relPath),
+    allChangedFiles,
     commitMsg,
   );
   if (!commitRes.ok) {

@@ -159,3 +159,74 @@ test("CLI ignores symlinked workflow files and refuses unsafe branch/measure fla
     fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
+
+test("CLI --mcp scaffolds project MCP configs, preserves existing entries, stays idempotent, and blocks symlinks", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "warmstash-init-mcp-"));
+  const outsideFile = path.join(os.tmpdir(), `warmstash-mcp-out-${Date.now()}.json`);
+  try {
+    // Seed existing configs for Claude Code, VS Code, and Codex.
+    fs.writeFileSync(
+      path.join(dir, ".mcp.json"),
+      JSON.stringify({ mcpServers: { keep: { command: "keep", args: [] } } }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(dir, ".vscode"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".vscode", "mcp.json"),
+      JSON.stringify({ servers: { existing: { type: "stdio", command: "x", args: [] } } }),
+      "utf8",
+    );
+    fs.mkdirSync(path.join(dir, ".codex"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, ".codex", "config.toml"),
+      '# User comment\n[mcp_servers.other]\ncommand = "other"\n',
+      "utf8",
+    );
+
+    // Dry-run does not modify files.
+    const dry = runCli(["--mcp", "--dry-run", "--json"], dir);
+    assert.equal(dry.status, 0, dry.stderr);
+    const dryOut = JSON.parse(dry.stdout) as { mcp: Array<{ status: string }> };
+    assert.ok(dryOut.mcp.length >= 4);
+    assert.equal(fs.existsSync(path.join(dir, ".agents", "plugins", "warmstash", "plugin.json")), false);
+
+    // Apply scaffolds/merges all 4 clients even with zero workflow files.
+    const applied = runCli(["--mcp", "--apply", "--json"], dir);
+    assert.equal(applied.status, 0, applied.stderr);
+    const mcpJson = JSON.parse(fs.readFileSync(path.join(dir, ".mcp.json"), "utf8")) as {
+      mcpServers: Record<string, unknown>;
+    };
+    assert.ok(mcpJson.mcpServers["keep"]);
+    assert.ok(mcpJson.mcpServers["warmstash"]);
+
+    const vsJson = JSON.parse(fs.readFileSync(path.join(dir, ".vscode", "mcp.json"), "utf8")) as {
+      servers: Record<string, { type: string }>;
+    };
+    assert.ok(vsJson.servers["existing"]);
+    assert.equal(vsJson.servers["warmstash"]?.type, "stdio");
+
+    const codexToml = fs.readFileSync(path.join(dir, ".codex", "config.toml"), "utf8");
+    assert.match(codexToml, /# User comment/);
+    assert.match(codexToml, /\[mcp_servers\.other\]/);
+    assert.match(codexToml, /\[mcp_servers\.warmstash\]/);
+    assert.ok(fs.existsSync(path.join(dir, ".agents", "plugins", "warmstash", "mcp_config.json")));
+
+    // Second run is idempotent.
+    const rerun = runCli(["--mcp", "--apply", "--json"], dir);
+    assert.equal(rerun.status, 0, rerun.stderr);
+    const rerunOut = JSON.parse(rerun.stdout) as { changed: boolean; mcp: Array<{ status: string }> };
+    assert.equal(rerunOut.changed, false);
+    assert.ok(rerunOut.mcp.every((m) => m.status === "unchanged"));
+
+    // Symlink target is refused.
+    fs.writeFileSync(outsideFile, "{}", "utf8");
+    fs.rmSync(path.join(dir, ".mcp.json"));
+    fs.symlinkSync(outsideFile, path.join(dir, ".mcp.json"));
+    const sym = runCli(["--mcp", "--mcp-clients", "claude-code", "--apply"], dir);
+    assert.equal(sym.status, 1);
+    assert.match(sym.stderr, /symlink/i);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    if (fs.existsSync(outsideFile)) fs.rmSync(outsideFile, { force: true });
+  }
+});
