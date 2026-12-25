@@ -39,17 +39,17 @@ const PRESET_MARKERS: Array<{ pattern: RegExp; mode: string }> = [
 const BUILD_SIGNAL_RE =
   /\b(pnpm|npm|yarn|bun|cargo|go\s+(build|test|vet)|uv\s+(sync|run)|pip\s+install|poetry\s+install|pytest|cmake|ninja|gradle|mvn|mvnw|bundle\s+install|setup-node|setup-go|setup-python|setup-uv|rust-toolchain)\b/i;
 
-const CACHE_ACTION_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache@[^\s#'"]+['"]?(.*)$/;
-const CACHE_RESTORE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/restore@[^\s#'"]+['"]?(.*)$/;
-const CACHE_SAVE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/save@[^\s#'"]+['"]?(.*)$/;
-const RUST_CACHE_RE = /^(\s*)(-\s+)?uses:\s*['"]?Swatinem\/rust-cache@[^\s#'"]+['"]?(.*)$/;
-const WARMSTASH_CACHE_RE = /^\s*(?:-\s+)?uses:\s*['"]?warmstash\/cache@/;
+const CACHE_ACTION_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache@[^\s#'"]+['"]?(.*)$/i;
+const CACHE_RESTORE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/restore@[^\s#'"]+['"]?(.*)$/i;
+const CACHE_SAVE_RE = /^(\s*)(-\s+)?uses:\s*['"]?actions\/cache\/save@[^\s#'"]+['"]?(.*)$/i;
+const RUST_CACHE_RE = /^(\s*)(-\s+)?uses:\s*['"]?Swatinem\/rust-cache@[^\s#'"]+['"]?(.*)$/i;
+const WARMSTASH_CACHE_RE = /^\s*(?:-\s+)?uses:\s*['"]?warmstash\/cache@/i;
 const SHA_PIN_RE = /@[0-9a-f]{40}\b/i;
-const SETUP_NODE_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-node@/;
-const SETUP_PYTHON_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-python@/;
-const SETUP_GO_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-go@/;
-const SETUP_UV_RE = /^\s*(?:-\s+)?uses:\s*['"]?astral-sh\/setup-uv@/;
-const CHECKOUT_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/checkout@/;
+const SETUP_NODE_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-node@/i;
+const SETUP_PYTHON_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-python@/i;
+const SETUP_GO_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/setup-go@/i;
+const SETUP_UV_RE = /^\s*(?:-\s+)?uses:\s*['"]?astral-sh\/setup-uv@/i;
+const CHECKOUT_RE = /^\s*(?:-\s+)?uses:\s*['"]?actions\/checkout@/i;
 const TOOLCHAIN_SETUP_RE =
   /^\s*(?:-\s+)?uses:\s*['"]?(actions\/setup-(node|python|go|java)|dtolnay\/rust-toolchain|pnpm\/action-setup|astral-sh\/setup-uv|oven-sh\/setup-bun|gradle\/actions\/setup-gradle)@/;
 
@@ -146,7 +146,7 @@ function detectPrivilegedPrTriggers(lines: string[], blockMask: boolean[]): stri
   for (let i = 0; i < lines.length; i++) {
     if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (indentOf(line) === 0 && /^on\s*:/.test(line)) {
+    if (indentOf(line) === 0 && /^(?:on|'on'|"on")\s*:/.test(line)) {
       onIdx = i;
       break;
     }
@@ -155,11 +155,24 @@ function detectPrivilegedPrTriggers(lines: string[], blockMask: boolean[]): stri
 
   const found = new Set<string>();
   const onLine = lines[onIdx] ?? "";
-  const inline = onLine.replace(/^on\s*:\s*/, "").replace(/\s+#.*$/, "").trim();
-  if (inline !== "") {
+  const inline = onLine.replace(/^(?:on|'on'|"on")\s*:\s*/, "").replace(/\s+#.*$/, "").trim();
+  const scanFlow = (text: string) => {
     for (const trigger of PRIVILEGED_PR_TRIGGERS) {
       const re = new RegExp(`(^|[\\s,{[\\]'"])${trigger}([\\s,}\\]:'"]|$)`);
-      if (re.test(inline)) found.add(trigger);
+      if (re.test(text)) found.add(trigger);
+    }
+  };
+  if (inline !== "") {
+    scanFlow(inline);
+    // Handle multi-line flow arrays/maps (`on: [\n  pull_request_target\n]`).
+    if ((inline.startsWith("[") && !inline.includes("]")) || (inline.startsWith("{") && !inline.includes("}"))) {
+      const closeCh = inline.startsWith("[") ? "]" : "}";
+      for (let i = onIdx + 1; i < lines.length; i++) {
+        if (!isActiveLine(lines, blockMask, i)) continue;
+        const part = (lines[i] ?? "").replace(/\s+#.*$/, "");
+        scanFlow(part);
+        if (part.includes(closeCh)) break;
+      }
     }
     return PRIVILEGED_PR_TRIGGERS.filter((t) => found.has(t));
   }
@@ -462,7 +475,7 @@ function ensurePermissionsInRange(
   for (let i = startIdx; i < endIdx; i++) {
     if (!isActiveLine(lines, blockMask, i)) continue;
     const line = lines[i] ?? "";
-    if (indentOf(line) === propIndent && line.trimStart().startsWith("permissions:")) {
+    if (indentOf(line) === propIndent && /^(?:permissions|'permissions'|"permissions")\s*:/.test(line.trimStart())) {
       permLineIdx = i;
       break;
     }
@@ -470,7 +483,7 @@ function ensurePermissionsInRange(
 
   if (permLineIdx >= 0) {
     const line = lines[permLineIdx] ?? "";
-    const afterColon = line.replace(/^\s*permissions:\s*/, "").replace(/\s+#.*$/, "").trim();
+    const afterColon = line.replace(/^\s*(?:permissions|'permissions'|"permissions")\s*:\s*/, "").replace(/\s+#.*$/, "").trim();
     if (afterColon === "{}") {
       const replacement = [`${pad}permissions:`, `${childPad}contents: read`, `${childPad}id-token: write`];
       const next = [...lines.slice(0, permLineIdx), ...replacement, ...lines.slice(permLineIdx + 1)];
@@ -492,10 +505,10 @@ function ensurePermissionsInRange(
         blockEnd = j;
         break;
       }
-      if (/^\s*id-token:\s*['"]?write['"]?\b/.test(next)) {
+      if (/^\s*(?:id-token|'id-token'|"id-token")\s*:\s*['"]?write['"]?\b/.test(next)) {
         return { lines, delta: 0, found: true };
       }
-      const idTokenMatch = next.match(/^\s*id-token:\s*(.+)$/);
+      const idTokenMatch = next.match(/^\s*(?:id-token|'id-token'|"id-token")\s*:\s*(.+)$/);
       if (idTokenMatch && idTokenMatch[1]) {
         const val = idTokenMatch[1].replace(/\s+#.*$/, "").trim().replace(/^['"]|['"]$/g, "").toLowerCase();
         if (val === "none") {
@@ -702,6 +715,12 @@ function rewriteCacheStep(
             addedReadonly = true;
           }
           mappedLookupOnly = true;
+        } else if (val.includes("${{")) {
+          if (!addedReadonly) {
+            keptLines.push(`${m[1]}readonly: ${m[2]!.replace(/\s+#.*$/, "").trim()}`);
+            addedReadonly = true;
+          }
+          mappedLookupOnly = true;
         } else {
           droppedKeys.push(entry.key);
         }
@@ -720,9 +739,21 @@ function rewriteCacheStep(
         }
         changes.push("Mapped rust-cache save-if: false to readonly: true");
       } else if (val.toLowerCase() !== "true") {
-        warnings.push(
-          `Removed conditional rust-cache "save-if" guard in job "${jobId}"; set "readonly: true" on untrusted runs if you only want to save conditionally.`,
-        );
+        const exprMatch = val.match(/^\$\{\{\s*(.+?)\s*\}\}$/);
+        if (exprMatch && exprMatch[1] && !addedReadonly) {
+          keptLines.push(
+            `${m?.[1] ?? " ".repeat(withBlock.childIndent)}readonly: \${{ !(${exprMatch[1]}) }}`,
+          );
+          addedReadonly = true;
+          changes.push("Mapped conditional rust-cache save-if to readonly expression");
+          warnings.push(
+            `Mapped conditional rust-cache "save-if" to inverted "readonly" expression in job "${jobId}"; verify boolean logic and test on a non-default branch.`,
+          );
+        } else {
+          warnings.push(
+            `Removed conditional rust-cache "save-if" guard in job "${jobId}"; set "readonly: true" on untrusted runs if you only want to save conditionally.`,
+          );
+        }
       }
       cursor = entry.end;
       continue;
@@ -778,11 +809,25 @@ function rewriteSetupStep(
     if (!withBlock) {
       const firstLine = stepLines[0] ?? "";
       const keyInd = firstLine.match(/^(\s*)(?:-\s+)?/)?.[1]?.length ?? 0;
-      const withPad = " ".repeat(keyInd + (firstLine.trimStart().startsWith("- ") ? 2 : 0));
-      const childPad = " ".repeat(withPad.length + 2);
+      const isDashPrefix = /^\s*-\s+/.test(firstLine);
+      const isBareDash = /^\s*-\s*$/.test(firstLine);
+      const nextInd = isBareDash
+        ? (stepLines[1] ? indentOf(stepLines[1]) : keyInd + 2)
+        : keyInd + (isDashPrefix ? 2 : 0);
+      const withPad = " ".repeat(nextInd);
+      const childPad = " ".repeat(nextInd + 2);
+      let insertAt = stepLines.length;
+      while (insertAt > 1 && isBlankOrComment(stepLines[insertAt - 1] ?? "")) {
+        insertAt--;
+      }
       changes.push("Set cache: false on actions/setup-go so warmstash owns the Go cache");
       return {
-        lines: [...stepLines, `${withPad}with:`, `${childPad}cache: false`],
+        lines: [
+          ...stepLines.slice(0, insertAt),
+          `${withPad}with:`,
+          `${childPad}cache: false`,
+          ...stepLines.slice(insertAt),
+        ],
         modified: true,
       };
     }

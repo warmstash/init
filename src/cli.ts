@@ -231,7 +231,7 @@ async function main(): Promise<void> {
       repoRoot: scanRoot,
       prRef: opts.measurePr,
       onLog: (msg) => {
-        if (!opts.json) console.log(`  ${p.dim(msg)}`);
+        if (!opts.json) console.log(`  ${p.dim(sanitizeTerminalText(msg))}`);
       },
     });
     if (opts.json) {
@@ -248,10 +248,10 @@ async function main(): Promise<void> {
       const r1 = formatDurationMs(row.run1Ms);
       const r2 = formatDurationMs(row.run2Ms);
       const delta = formatDelta(row.baselineMs ?? row.run1Ms, row.run2Ms);
-      console.log(`    ${row.file}  cold=${r1}  warm=${r2}  ${p.bold(delta)}`);
+      console.log(`    ${sanitizeTerminalText(row.file)}  cold=${r1}  warm=${r2}  ${p.bold(delta)}`);
     }
     if (res.prUrl) {
-      console.log(`\n  PR: ${res.prUrl}`);
+      console.log(`\n  PR: ${sanitizeTerminalText(res.prUrl)}`);
     }
     return;
   }
@@ -496,6 +496,11 @@ async function main(): Promise<void> {
   }
 
   const branchName = resolveUniqueTrialBranch(scanRoot, opts.branch);
+  const mcpSnapshots = changedMcpPlans.map((pl) => ({
+    absPath: pl.absPath,
+    existed: fs.existsSync(pl.absPath),
+    original: fs.existsSync(pl.absPath) ? fs.readFileSync(pl.absPath, "utf8") : "",
+  }));
   for (const pl of changedPlans) {
     writeWorkflowFileSafely(scanRoot, pl.absPath, pl.result.updatedYaml);
   }
@@ -516,9 +521,20 @@ async function main(): Promise<void> {
     commitMsg,
   );
   if (!commitRes.ok) {
-    // Restore original files if git branch/commit failed
+    // Restore original workflow and MCP files if git branch/commit failed
     for (const pl of changedPlans) {
       writeWorkflowFileSafely(scanRoot, pl.absPath, pl.original);
+    }
+    for (const snap of mcpSnapshots) {
+      try {
+        if (snap.existed) {
+          fs.writeFileSync(snap.absPath, snap.original, "utf8");
+        } else if (fs.existsSync(snap.absPath)) {
+          fs.rmSync(snap.absPath, { force: true });
+        }
+      } catch {
+        // best-effort rollback
+      }
     }
     throw new Error(commitRes.error || "Failed to commit workflow changes");
   }
@@ -541,7 +557,11 @@ async function main(): Promise<void> {
       );
       return;
     }
-    console.log(p.green(`  Committed ${changedPlans.length} file(s) on branch "${branchName}" (${commitSha}).`));
+    console.log(
+      p.green(
+        `  Committed ${allChangedFiles.length} file(s) on branch "${sanitizeTerminalText(branchName)}" (${commitSha}).`,
+      ),
+    );
     console.log(`  Undo anytime: ${p.bold(`git revert ${quotedSha}`)}`);
     return;
   }

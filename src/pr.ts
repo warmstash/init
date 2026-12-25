@@ -199,9 +199,9 @@ export function createBranchAndCommit(
   const prevHeadRes = runCmd("git", ["rev-parse", "HEAD"], repoRoot);
   const rollbackBranch = () => {
     runCmd("git", ["reset", "--mixed", "HEAD"], repoRoot);
-    if (prevRefRes.ok && prevRefRes.stdout) {
-      runCmd("git", ["checkout", prevRefRes.stdout], repoRoot);
-    } else if (prevHeadRes.ok && prevHeadRes.stdout) {
+    if (prevRefRes.ok && prevRefRes.stdout && !prevRefRes.stdout.startsWith("-")) {
+      runCmd("git", ["checkout", "--", prevRefRes.stdout], repoRoot);
+    } else if (prevHeadRes.ok && prevHeadRes.stdout && /^[0-9a-f]{7,40}$/i.test(prevHeadRes.stdout)) {
       runCmd("git", ["checkout", "--detach", prevHeadRes.stdout], repoRoot);
     }
     runCmd("git", ["branch", "-D", "--", validBranch], repoRoot);
